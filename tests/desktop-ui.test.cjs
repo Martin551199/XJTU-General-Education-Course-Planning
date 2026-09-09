@@ -1,0 +1,25 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const S=require('../dist/sync-core.js');
+const base=JSON.parse(fs.readFileSync(require('node:path').join(__dirname,'../dist/data/catalog.json'),'utf8'));
+function ui(ready=true){
+  const nodes=new Map(),listeners={},calls=[],applied=[],messages=[];
+  const element=id=>{if(!nodes.has(id))nodes.set(id,{textContent:'',hidden:true,disabled:false});return nodes.get(id);};
+  const popup={closed:false,document:{body:{}},location:{href:'about:blank'},close(){this.closed=true;},focus(){},postMessage(x){messages.push(x);}};
+  const app={bundled:base,current:()=>base,apply:x=>applied.push(x),showCatalog(){},reset(){}};
+  const window={PlannerApp:app,SyncCore:S,xjtuSyncHelper(){},open:()=>popup,addEventListener:(kind,fn)=>{listeners[kind]=fn;}};
+  vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../dist/sync-ui.js'),'utf8'),{window,document:{getElementById:element},location:{origin:'http://127.0.0.1:8766',protocol:'http:',hash:''},crypto:require('node:crypto').webcrypto,URLSearchParams,AbortSignal,setTimeout:()=>1,clearTimeout(){},fetch:async(path)=>{calls.push(path);return {ok:ready,json:async()=>({ready})};}});
+  return {element,popup,calls,applied,messages,receive:x=>listeners.message(x)};
+}
+test('local sync starts the companion before navigating the new window',async()=>{
+ const h=ui();await h.element('sync-open').onclick();assert.deepEqual(h.calls,['/api/sync-start']);assert.match(h.popup.location.href,/^http:\/\/127.0.0.1:8768\/sync.html#/);assert.equal(h.popup.closed,false);
+});
+test('unavailable companion closes placeholder instead of opening a connection-refused page',async()=>{
+ const h=ui(false);await h.element('sync-open').onclick();assert.equal(h.popup.closed,true);assert.equal(h.popup.location.href,'about:blank');assert.equal(h.element('desktop-setup').open,true);assert.match(h.element('sync-status').textContent,/未能启动/);
+});
+test('desktop results require matching origin, window and nonce before automatic application',async()=>{
+ const h=ui();await h.element('sync-open').onclick();const nonce=new URLSearchParams(h.popup.location.href.split('#')[1]).get('nonce');
+ const payload={format:S.FORMAT,version:1,source:S.SOURCE,complete:true,scope:base.meta.scope,startedAt:new Date().toISOString(),capturedAt:new Date().toISOString(),total:1,pages:1,courses:[{...base.courses[0],enrolled:1,capacity:100,detailFresh:false,sourcePage:1}]};
+ const data={type:'xjtu-desktop-result',nonce,payload},event={origin:'http://127.0.0.1:8768',source:h.popup,data};
+ h.receive({...event,origin:'https://evil.example'});h.receive({...event,source:{}});h.receive({...event,data:{...data,nonce:'wrong'}});assert.equal(h.applied.length,0);
+ h.receive(event);assert.equal(h.applied.length,1);assert.equal(h.messages.at(-1).applied,true);h.receive(event);assert.equal(h.applied.length,1);
+});

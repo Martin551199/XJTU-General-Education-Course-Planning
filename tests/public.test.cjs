@@ -9,5 +9,5 @@ test('public bundle excludes account state, source captures and backend access',
 });
 test('public HTML local assets and source links resolve',()=>{
   const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
-  for(const m of html.matchAll(/(?:src|href)="([^"#][^"]*)"/g)){if(/^(https?:|data:)/.test(m[1]))continue;assert.ok(fs.existsSync(path.join(root,m[1])),m[1]);}
+  for(const m of html.matchAll(/(?:src|href)="([^"#][^"]*)"/g)){if(/^(https?:|data:)/.test(m[1]))continue;assert.ok(fs.existsSync(path.join(root,m[1].split('?')[0])),m[1]);}
 });

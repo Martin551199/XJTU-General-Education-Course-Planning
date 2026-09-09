@@ -1,0 +1,30 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>交大官方课程同步</title><style>body{font:17px/1.7 system-ui,sans-serif;color:#20394e;background:#f4f6f8;margin:0;padding:8vh 24px}main{max-width:640px;margin:auto;background:white;border:1px solid #dce3e9;border-radius:14px;padding:32px}h1{font-size:26px}button{font:inherit;padding:10px 20px;border-radius:7px;border:1px solid #bdc9d4;background:white;cursor:pointer}.primary{background:#9e2d3c;color:white;border:0}small{color:#637589}#status{padding:18px;background:#f2f5f7;border-radius:8px;overflow-wrap:anywhere}button:disabled{opacity:.5}</style><main><small>通识选课手册 · 本机同步助手</small><h1>在官方窗口验证，课程自动返回</h1><p id="status" role="status">正在连接选课手册…</p><p>账号、密码、扫码和验证码都在交大官方窗口完成。若学校要求选择批次或校区，请选择本学期兴庆校区，再进入基础通识类。</p><button id="start" class="primary" hidden>打开官方登录并同步</button> <button id="cancel">取消同步</button><p><small>此助手只在本机运行。登录会话不会上传到网站，空闲 15 分钟后关闭官方窗口。同步期间请勿关闭官方窗口。</small></p></main><script>
+'use strict';
+const allowed=new Set(['https://xjtu-general-course-planner.martin090519.chatgpt.site','http://127.0.0.1:8766','http://localhost:8766','http://127.0.0.1:8767']);
+const params=new URLSearchParams(location.hash.slice(1)),parent=params.get('parent'),nonce=params.get('nonce'),status=document.getElementById('status'),start=document.getElementById('start'),cancel=document.getElementById('cancel');
+let stopped=false,started=false,delivered=false,timer,channel;
+const send=(type,extra={})=>{if(window.opener&&!window.opener.closed)window.opener.postMessage({type:'xjtu-desktop-'+type,nonce,...extra},parent);};
+const api=async(path)=>{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({nonce,parent}),signal:AbortSignal.timeout(10000)});const data=await r.json();if(!r.ok)throw Error(data.error||'本地助手响应失败');return data;};
+async function poll(){
+  if(stopped)return;
+  try{const j=await api('/status');status.textContent=j.message;send('progress',{message:j.message});
+    if(j.state==='done'&&j.payload){delivered=true;send('result',{payload:j.payload});channel=setInterval(()=>send('result',{payload:j.payload}),1000);setTimeout(()=>clearInterval(channel),60000);return;}
+    if(['error','cancelled'].includes(j.state)){send('error',{message:j.message});stopped=true;return;}
+    timer=setTimeout(poll,700);
+  }catch(e){status.textContent=e.message;send('error',{message:e.message});stopped=true;}
+}
+async function begin(){if(started)return;started=true;start.hidden=true;try{await api('/start');poll();}catch(e){status.textContent=e.message;send('error',{message:e.message});}}
+if(!allowed.has(parent)||!/^[a-f0-9]{32}$/.test(nonce||'')||!window.opener){status.textContent='请从选课手册的“同步最新课程”按钮进入此页面。';cancel.disabled=true;}
+else{
+  send('connected');status.textContent='正在等待手册确认此次同步…';
+  window.addEventListener('message',async e=>{if(e.origin!==parent||e.source!==window.opener||e.data?.nonce!==nonce)return;
+    if(e.data.type==='xjtu-desktop-start')begin();
+    if(e.data.type==='xjtu-desktop-ack'){clearInterval(channel);await api('/ack').catch(()=>{});status.textContent=e.data.applied?'同步完成，课程已更新。可返回选课手册查看方案。':'课程已返回，但尚未应用。请回到手册查看校验结果或更新预览。';cancel.textContent='关闭此窗口';cancel.onclick=()=>window.close();}
+  });
+  start.onclick=begin;
+  // Older browsers may delay opener messages; this is a visible user-controlled fallback.
+  setTimeout(()=>{if(!started){start.hidden=false;status.textContent='连接已建立，点击下方按钮继续。';}},2500);
+  cancel.onclick=async()=>{stopped=true;clearTimeout(timer);clearInterval(channel);if(started)await api('/cancel').catch(()=>{});status.textContent='同步已取消。';send('error',{message:'同步已取消，现有数据未改变。'});};
+  window.addEventListener('pagehide',()=>{if(started&&!delivered)fetch('/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({nonce,parent}),keepalive:true}).catch(()=>{});});
+}
+</script></html>

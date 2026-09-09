@@ -1,0 +1,5 @@
+﻿交大通识同步助手
+Windows + Python 3.10+ + Microsoft Edge。
+完整解压后双击“启动同步助手.cmd”，然后返回选课手册点击同步。
+账号密码只在官方窗口输入。不要关闭正在同步的官方窗口。
+详细说明：https://xjtu-general-course-planner.martin090519.chatgpt.site/README.md
