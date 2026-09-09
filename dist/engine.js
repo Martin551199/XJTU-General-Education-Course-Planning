@@ -65,6 +65,9 @@
     if(c.selected)reasons.push('选课页已选');
     if(c.full||c.remaining===0)reasons.push('当前满员');
     if(c.timeUnknown)reasons.push('上课时间待确认');
+    if(c.remaining===null)reasons.push('课程余量待确认');
+    if(!MODULES.includes(c.module))reasons.push('课程模块待确认');
+    if(c.sessions.some(s=>s.end>12||s.weeks.some(w=>w>16)))reasons.push('超出当前课表可安排范围');
     if(c.extraPractice&&!state.allowPractice)reasons.push('另有未排定实践');
     if(state.respectSiteConflict&&c.siteConflict)reasons.push('选课页标记冲突');
     if(busyConflict(c,new Set(state.busy||[])))reasons.push('与没空时段冲突');
