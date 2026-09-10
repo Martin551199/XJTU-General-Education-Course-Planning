@@ -1,5 +1,6 @@
 (function(root){
   'use strict';
+  const Curriculum=typeof module!=='undefined'?require('./curriculum.js'):root.Curriculum;
   const MODULES=['科学探索与技术创新','全球视野与中国道路','文化传承与艺术审美','生命关怀与社会认知','哲学智慧与创新思维','经典导读与学术写作'];
   const GROUPS=['经管类','艺术类','创新类'];
   const norm=s=>String(s||'').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
@@ -27,7 +28,8 @@
   function busyConflict(c,busy){return c.sessions.some(s=>s.weeks.some(w=>range(s.start,s.end).some(p=>busy.has(`${w}-${s.day}-${p}`))));}
   function same(a,b){return !!(a.code&&b.code&&a.code===b.code)||norm(a.name)===norm(b.name);}
   function dedupe(cs){const out=[];for(const c of cs)if(!out.some(x=>same(x,c)))out.push(c);return out;}
-  function audit(cs,cohort=2026){
+  function audit(cs,cohort=2026,requirements=null){
+    if(requirements)return Curriculum.audit(dedupe(cs),requirements);
     cs=dedupe(cs); const modules=Object.fromEntries(MODULES.map(m=>[m,0]));
     let core=0,elective=0,entrepreneurship=0;
     let allocations=new Map([['0,0,0',[0,0,0]]]);
@@ -73,15 +75,16 @@
     if(busyConflict(c,new Set(state.busy||[])))reasons.push('与没空时段冲突');
     if(fixed.some(x=>conflict(c,x)))reasons.push('与本学期保留课程冲突');
     const count=base.filter(x=>x.type!=='external'&&x.module===c.module).length;
-    if(count>=2)reasons.push('该模块已达两门');
+    const cap=state.curriculum?state.curriculum.maxPerModule:2;
+    if(cap&&count>=cap)reasons.push(cap===2?'该模块已达两门':`该模块已达 ${cap} 门`);
     if(state.avoidNegative&&c.reviewScore!==null&&c.reviewScore<3)reasons.push('民间评价偏负面');
     return [...new Set(reasons)];
   }
   const weights={balanced:[.45,.35,.2],steady:[.25,.15,.6],reviews:[.25,.6,.15],requirements:[.7,.2,.1]};
-  const benefits=(before,after)=>after.items.reduce((s,it)=>{let old=before.items.find(x=>x.key===it.key);return s+(Math.min(it.current,it.target)-Math.min(old.current,it.target))/it.target*(it.key==='energy'?3:1);},0);
+  const benefits=(before,after)=>after.items.reduce((s,it)=>{let old=before.items.find(x=>x.key===it.key);return s+(Math.min(it.current,it.target)-Math.min(old.current,it.target))/it.target*(it.key==='energy'||it.key.startsWith('required-')?3:1);},0);
   function generate(state,catalog){
     const fixed=catalog.filter(c=>(state.retained||[]).includes(c.id));
-    const prior=state.completed||[],base=dedupe([...prior,...fixed]),before=audit(base,state.cohort);
+    const prior=state.completed||[],base=dedupe([...prior,...fixed]),before=audit(base,state.cohort,state.curriculum);
     const slots=Math.max(0,Math.min(2,+state.target||2)-fixed.length);
     if(!slots)return {plans:[],eligible:0,message:'本学期保留课程已达到目标门数；可以提高目标至两门，或调整本地保留状态。'};
     const candidates=catalog.filter(c=>!eligible(c,state,catalog).length);
@@ -91,13 +94,14 @@
     else for(let i=0;i<candidates.length;i++)for(let j=i+1;j<candidates.length;j++){
       let a=candidates[i],b=candidates[j];
       if(same(a,b)||conflict(a,b))continue;
-      if(a.module===b.module&&base.filter(c=>c.type!=='external'&&c.module===a.module).length>0)continue;
+      const cap=state.curriculum?state.curriculum.maxPerModule:2;
+      if(cap&&a.module===b.module&&base.filter(c=>c.type!=='external'&&c.module===a.module).length+2>cap)continue;
       combinations.push([a,b]);
     }
     const fallback=slots===2&&!combinations.length;
     if(fallback)combinations=candidates.map(c=>[c]);
     const metrics=combinations.map(cs=>{
-      const after=audit([...base,...cs],state.cohort);
+      const after=audit([...base,...cs],state.cohort,state.curriculum);
       const gain=benefits(before,after);
       const quality=cs.reduce((s,c)=>s+(c.reviewScore===null?.5:((c.reviewScore*c.reviewCount+3*2)/(c.reviewCount+2)-1)/4),0)/cs.length;
       const ease=cs.reduce((s,c)=>s+(1-pressure(c).value/100),0)/cs.length;
@@ -113,7 +117,7 @@
       const best=sorted.find(m=>!seen.has(m.key)); if(!best)continue;
       seen.add(best.key);
       const ordered=[...best.courses].sort((a,b)=>{
-        const priority=c=>benefits(before,audit([...base,c],state.cohort))*25+(c.reviewScore||3)*5+pressure(c).value*.25;
+        const priority=c=>benefits(before,audit([...base,c],state.cohort,state.curriculum))*25+(c.reviewScore||3)*5+pressure(c).value*.25;
         return priority(b)-priority(a)||a.id.localeCompare(b.id);
       });
       const differences=best.after.items.flatMap(it=>{const old=before.items.find(x=>x.key===it.key);return it.current>old.current&&old.current<it.target?[`${it.label} ${old.current} → ${it.current}/${it.target} ${it.unit}`]:[];});
