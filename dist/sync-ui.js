@@ -3,6 +3,25 @@
   const app=window.PlannerApp,S=window.SyncCore,$=id=>document.getElementById(id);
   let pending=null,received=false;
   const say=t=>{$('sync-status').textContent=t;};
+  const nav=typeof navigator==='undefined'?{}:navigator;
+  const mobile=/Android|iPhone|iPad|iPod|Mobile|MicroMessenger/i.test(nav.userAgent||'')||(/Macintosh/.test(nav.userAgent||'')&&nav.maxTouchPoints>1);
+  const unsupported=mobile||!!nav.userAgent&&!/Windows/.test(nav.userAgent);
+  function showTransfer(){
+    $('sync-transfer').hidden=false;
+    say(mobile?'手机不能运行 Windows 同步助手，也不能通过本机地址连接电脑。请导入电脑同步后导出的课程 JSON；微信中无法选文件时，请在系统浏览器打开本站。':'当前设备没有可用的 Windows 同步助手。可以从 Windows 电脑导出课程文件，在这里导入。');
+  }
+  if(unsupported){$('sync-open').textContent='更新课程数据（导入）';showTransfer();}
+  $('sync-export').onclick=()=>{
+    try{
+      const raw=localStorage.getItem('xjtu-general-catalog-sync-v1');
+      if(!raw)throw Error('尚无官方同步数据可导出。请先在 Windows 电脑完成一次官方同步，再导出课程文件。');
+      const safe=S.validate(JSON.parse(raw));
+      if(S.scopeKey(safe.scope)!==S.scopeKey(app.current().meta.scope))throw Error('缓存范围与当前课表不一致，请重新同步后再导出。');
+      const blob=new Blob([JSON.stringify(safe,null,2)],{type:'application/json;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');
+      a.href=url;a.download='交大通识课程-'+safe.capturedAt.slice(0,10)+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      say('课程文件已导出。发送到手机后，在本站导入并应用更新；文件只含课程信息，不含账号、已修记录或没空时段。');
+    }catch(e){say(e.message||'导出失败，请先完成一次官方同步。');}
+  };
   function preview(raw){
     const safe=S.validate(raw),next=S.merge(safe,app.bundled),change=S.diff(app.current().courses,next.courses);
     if(S.scopeKey(safe.scope)!==S.scopeKey(app.bundled.meta.scope))throw Error('同步范围为“'+safe.scope+'”。当前课表仅支持“'+app.bundled.meta.scope+'”，未应用更新，请切换官方批次与校区后重试。');
@@ -15,6 +34,7 @@
   let desktopWindow=null,desktopNonce='',desktopDone=false,connectTimer=null,desktopTimer=null;
   const desktopOrigin='http://127.0.0.1:8768';
   $('sync-open').onclick=async()=>{
+    if(unsupported){showTransfer();return;}
     if(desktopWindow&&!desktopWindow.closed&&!desktopDone){desktopWindow.focus();say('同步窗口已打开，请在官方窗口完成验证。');return;}
     clearTimeout(connectTimer);clearTimeout(desktopTimer);desktopDone=false;
     desktopNonce=Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
@@ -38,7 +58,10 @@
       connectTimer=setTimeout(()=>{say('同步窗口尚未响应。请检查窗口是否被浏览器隔离；也可从本地版重试。');$('desktop-setup').open=true;},10000);
       desktopTimer=setTimeout(()=>{desktopDone=true;say('同步等待已超时，现有数据未改变。请关闭同步窗口后重试。');},21*60*1000);
     }catch(e){
-      desktopDone=true;desktopWindow.close();$('desktop-setup').open=true;
+      desktopDone=true;
+      try{desktopWindow.document.body.textContent='未能连接本机同步助手。请关闭此页，回到通识选课手册查看启动或课程文件导入指引。';}catch{}
+      try{desktopWindow.close();}catch{}
+      $('desktop-setup').open=true;$('sync-transfer').hidden=false;
       say(e.name==='TypeError'||e.name==='TimeoutError'?'无法连接本机助手。请先运行“启动同步助手.cmd”再试；若浏览器询问本地网络访问，请允许本次连接。也可打开本地版直接同步。':e.message);
     }finally{$('sync-open').disabled=false;}
   };
