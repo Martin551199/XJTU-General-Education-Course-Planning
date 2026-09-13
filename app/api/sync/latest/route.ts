@@ -19,27 +19,22 @@ function runtime() {
   return { bucket, secret: env.SYNC_UPLOAD_SECRET ?? "" };
 }
 
-function validPayload(raw: unknown): raw is {
-  format: string;
-  version: number;
-  source: string;
-  complete: boolean;
-  scope: string;
-  capturedAt: string;
-  total: number;
-  courses: unknown[];
-} {
+function cleanPayload(raw: unknown) {
   if (!raw || typeof raw !== "object") return false;
   const value = raw as Record<string, unknown>;
   if (
     value.format !== "xjtu-general-sync" || value.version !== 1 ||
     value.source !== "https://xkfw.xjtu.edu.cn" || value.complete !== true ||
-    typeof value.scope !== "string" || value.scope.length < 5 || value.scope.length > 300 ||
+    typeof value.scope !== "string" || value.scope.length < 5 || value.scope.length > 160 ||
+    typeof value.startedAt !== "string" || !Number.isFinite(Date.parse(value.startedAt)) ||
     typeof value.capturedAt !== "string" || !Number.isFinite(Date.parse(value.capturedAt)) ||
+    Date.parse(value.capturedAt) < Date.parse(value.startedAt) ||
+    !Number.isInteger(value.pages) || Number(value.pages) < 1 || Number(value.pages) > 1000 ||
     !Number.isInteger(value.total) || !Array.isArray(value.courses) ||
     value.courses.length < 1 || value.courses.length > 5000 || value.total !== value.courses.length
   ) return false;
   const ids = new Set<string>();
+  const courses: Record<string, unknown>[] = [];
   for (const item of value.courses) {
     if (!item || typeof item !== "object") return false;
     const row = item as Record<string, unknown>;
@@ -47,12 +42,34 @@ function validPayload(raw: unknown): raw is {
       typeof row.id !== "string" || !/^[A-Z]+\d+\[\d+\]$/.test(row.id) || ids.has(row.id) ||
       typeof row.code !== "string" || !/^[A-Z]+\d+$/.test(row.code) ||
       typeof row.name !== "string" || row.name.length < 1 || row.name.length > 500 ||
-      !Number.isFinite(row.credits) || !Number.isInteger(row.capacity) ||
-      !Array.isArray(row.scheduleText) || !["core", "elective"].includes(String(row.type))
+      row.id.split("[")[0] !== row.code ||
+      typeof row.teachers !== "string" || row.teachers.length > 1000 ||
+      typeof row.module !== "string" || row.module.length > 100 ||
+      !Number.isFinite(row.credits) || Number(row.credits) <= 0 || Number(row.credits) > 30 ||
+      !Number.isInteger(row.capacity) || Number(row.capacity) < 0 || Number(row.capacity) > 100000 ||
+      !(row.enrolled === null || (Number.isInteger(row.enrolled) && Number(row.enrolled) >= 0 && Number(row.enrolled) <= 100000)) ||
+      typeof row.full !== "boolean" || !Array.isArray(row.scheduleText) || row.scheduleText.length > 100 ||
+      row.scheduleText.some(text => typeof text !== "string" || text.length > 1000) ||
+      !Array.isArray(row.remarks) || row.remarks.length > 50 || row.remarks.some(text => typeof text !== "string" || text.length > 2000) ||
+      !["core", "elective"].includes(String(row.type)) ||
+      !Number.isInteger(row.sourcePage) || Number(row.sourcePage) < 1 || Number(row.sourcePage) > Number(value.pages)
     ) return false;
     ids.add(row.id);
+    const shortText = (field: string, max: number) => typeof row[field] === "string" && row[field].length <= max ? row[field] : "";
+    courses.push({
+      id: row.id, code: row.code, name: row.name, teachers: row.teachers,
+      type: row.type, module: row.module, credits: row.credits, capacity: row.capacity,
+      enrolled: row.enrolled, full: row.full, scheduleText: row.scheduleText, remarks: row.remarks,
+      hours: shortText("hours", 80), department: shortText("department", 200),
+      exam: shortText("exam", 200), detailText: shortText("detailText", 60000),
+      detailFresh: row.detailFresh === true, sourcePage: row.sourcePage,
+    });
   }
-  return true;
+  return {
+    format: "xjtu-general-sync", version: 1, source: "https://xkfw.xjtu.edu.cn", complete: true,
+    scope: value.scope, startedAt: value.startedAt, capturedAt: value.capturedAt,
+    pages: value.pages, total: courses.length, courses,
+  };
 }
 
 function hexBytes(value: string) {
@@ -99,13 +116,14 @@ export async function POST(request: Request) {
     const timestamp = request.headers.get("x-sync-timestamp") || "";
     const signature = request.headers.get("x-sync-signature") || "";
     if (!(await signed(secret, timestamp, body, signature))) return response({ error: "invalid_signature" }, 401);
-    const payload: unknown = JSON.parse(body);
-    if (!validPayload(payload)) return response({ error: "invalid_course_snapshot" }, 400);
+    const payload = cleanPayload(JSON.parse(body));
+    if (!payload) return response({ error: "invalid_course_snapshot" }, 400);
     const previous = await bucket.head(OBJECT_KEY);
     if (previous?.customMetadata?.capturedAt && Date.parse(previous.customMetadata.capturedAt) > Date.parse(payload.capturedAt)) {
       return response({ error: "older_snapshot" }, 409);
     }
-    await bucket.put(OBJECT_KEY, body, {
+    const cleanBody = JSON.stringify(payload);
+    await bucket.put(OBJECT_KEY, cleanBody, {
       httpMetadata: { contentType: "application/json; charset=utf-8" },
       customMetadata: { capturedAt: payload.capturedAt, total: String(payload.total), scope: payload.scope.slice(0, 300) },
     });
