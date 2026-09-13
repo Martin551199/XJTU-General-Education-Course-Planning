@@ -1,1 +1,5 @@
-{"project_id":"appgprj_6aa1334403988191ab8e2f192b2951fd","static":{"directory":"dist","not_found_handling":"404-page"}}
+{
+  "project_id": "appgprj_6aa1334403988191ab8e2f192b2951fd",
+  "d1": null,
+  "r2": "BUCKET"
+}

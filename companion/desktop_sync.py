@@ -2,7 +2,7 @@
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
-import json, queue, re, secrets, threading, time, webbrowser
+import hashlib, hmac, json, queue, re, secrets, threading, time, urllib.error, urllib.request, webbrowser
 
 ROOT = Path(__file__).resolve().parent
 PORT = 8768
@@ -13,6 +13,69 @@ JOBS = {}
 LOCK = threading.Lock()
 TASKS = queue.Queue()
 TTL = 20 * 60
+CLOUD_SYNC_URL = 'https://xjtu-general-course-planner.martin090519.chatgpt.site/api/sync/latest'
+CLOUD_SYNC_KEY = ROOT / 'data' / 'cloud-sync.key'
+DETAIL_CACHE = ROOT / 'data' / 'sync-detail-cache.json'
+
+
+def load_detail_cache():
+    cache = {}
+    sources = [ROOT / 'data' / 'catalog.json', DETAIL_CACHE]
+    for path in sources:
+        try:
+            raw = json.loads(path.read_text(encoding='utf-8'))
+            rows = raw.get('courses', []) if isinstance(raw, dict) and isinstance(raw.get('courses'), list) else []
+            if path == DETAIL_CACHE and isinstance(raw, dict) and isinstance(raw.get('details'), dict):
+                rows = [dict(value, code=code) for code, value in raw['details'].items() if isinstance(value, dict)]
+            for row in rows:
+                code = row.get('code', '')
+                if not isinstance(code, str) or not re.fullmatch(r'[A-Z]+\d+', code):
+                    continue
+                cache[code] = {
+                    'department': str(row.get('department', ''))[:200],
+                    'exam': str(row.get('exam', ''))[:200],
+                    'detailText': str(row.get('detailText', ''))[:60000],
+                }
+        except (OSError, ValueError, TypeError):
+            continue
+    return cache
+
+
+def save_detail_cache(payload):
+    try:
+        details = load_detail_cache()
+        for row in payload.get('courses', []):
+            code = row.get('code', '') if isinstance(row, dict) else ''
+            if re.fullmatch(r'[A-Z]+\d+', code) and any(row.get(key) for key in ('department', 'exam', 'detailText')):
+                details[code] = {key: str(row.get(key, ''))[:60000 if key == 'detailText' else 200]
+                                 for key in ('department', 'exam', 'detailText')}
+        DETAIL_CACHE.parent.mkdir(exist_ok=True)
+        temp = DETAIL_CACHE.with_suffix('.tmp')
+        temp.write_text(json.dumps({'version': 1, 'details': details}, ensure_ascii=False), encoding='utf-8')
+        temp.replace(DETAIL_CACHE)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def publish_cloud_snapshot(payload):
+    try:
+        secret = CLOUD_SYNC_KEY.read_text(encoding='utf-8').strip()
+        if len(secret) < 32 or len(secret) > 512:
+            return False
+        body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        timestamp = str(int(time.time()))
+        signature = hmac.new(secret.encode('utf-8'), timestamp.encode('ascii') + b'.' + body, hashlib.sha256).hexdigest()
+        request = urllib.request.Request(CLOUD_SYNC_URL, data=body, method='POST', headers={
+            'Content-Type': 'application/json',
+            'X-Sync-Timestamp': timestamp,
+            'X-Sync-Signature': signature,
+            'User-Agent': 'XJTU-General-Course-Planner/1.4',
+        })
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.load(response)
+        return result.get('published') is True
+    except (OSError, ValueError, TypeError, urllib.error.URLError):
+        return False
 
 
 def update(job, **fields):
@@ -48,7 +111,9 @@ def run_browser_tasks():
             elif kind == 'result':
                 payload = event.get('payload')
                 if isinstance(payload, dict) and payload.get('complete') is True and len(json.dumps(payload)) < 12000000:
-                    update(job, state='done', message='课程已读取完成，正在返回选课手册。', payload=payload)
+                    save_detail_cache(payload)
+                    shared = publish_cloud_snapshot(payload)
+                    update(job, state='done', message='课程已读取完成并已共享到所有网页设备。' if shared else '课程已读取完成；公共快照发布暂未成功，当前电脑仍可使用本次结果。', payload=payload, cloudPublished=shared)
             elif kind == 'error':
                 update(job, state='error', message=str(event.get('message', '同步失败'))[:500])
 
@@ -96,7 +161,8 @@ def run_browser_tasks():
                         }""")
                         if ready:
                             helper = (ROOT / 'school-helper.js').read_text(encoding='utf-8')
-                            page.evaluate(helper + '\n; xjtuSyncHelper("", true);')
+                            cache = json.dumps(load_detail_cache(), ensure_ascii=False)
+                            page.evaluate('window.__xjtuPlannerDetailCache=' + cache + ';\n' + helper + '\n; xjtuSyncHelper("", true);')
                             injected = True
                         elif not tab_clicked:
                             # Choose a visible course-list navigation tab, never a course/action button.

@@ -29,7 +29,7 @@
     const clean=validate(payload),oldByCode=new Map(bundled.courses.map(c=>[c.code,c])),reviews=bundled.reviews;
     const courses=clean.courses.map(c=>{
       const old=oldByCode.get(c.code),fresh=c.detailFresh;
-      const department=fresh?c.department:(old?.department||''),exam=fresh?c.exam:(old?.exam||''),detailText=fresh?c.detailText:(old?.detailText||'');
+      const department=fresh?c.department:(old?.department||c.department||''),exam=fresh?c.exam:(old?.exam||c.exam||''),detailText=fresh?c.detailText:(old?.detailText||c.detailText||'');
       const reviewIds=[],relatedReviewIds=[];
       reviews.forEach((r,i)=>{if(norm(r.name)===norm(c.name))reviewIds.push(i);else if(norm(r.name.split(/[（(]/)[0])===norm(c.name))relatedReviewIds.push(i);});
       const values=reviewIds.map(i=>reviews[i].value).filter(v=>Number.isFinite(v)&&v>=1&&v<=5),coreGroups=[];

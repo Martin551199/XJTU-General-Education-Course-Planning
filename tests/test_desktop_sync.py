@@ -1,4 +1,5 @@
-import http.client, importlib.util, json, pathlib, threading, unittest
+import http.client, importlib.util, io, json, pathlib, tempfile, threading, unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / 'companion'
 spec = importlib.util.spec_from_file_location('companion', ROOT / 'desktop_sync.py')
@@ -60,6 +61,23 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.request('/start', {'nonce': self.nonce, 'parent': 'https://evil.example'})[0], 403)
         self.assertEqual(self.request('/start', {'nonce': '../bad', 'parent': 'http://127.0.0.1:8766'})[0], 400)
         self.assertFalse(app.JOBS)
+
+    def test_cloud_publish_signs_the_exact_course_payload(self):
+        payload = {'format': 'xjtu-general-sync', 'complete': True, 'courses': [{'id': 'CORE1[01]'}]}
+        with tempfile.TemporaryDirectory() as directory:
+            key = pathlib.Path(directory) / 'key'
+            key.write_text('a' * 64, encoding='utf-8')
+
+            def open_request(outgoing, timeout):
+                self.assertEqual(timeout, 20)
+                headers = {name.lower(): value for name, value in outgoing.header_items()}
+                timestamp = headers['x-sync-timestamp']
+                expected = app.hmac.new(b'a' * 64, timestamp.encode('ascii') + b'.' + outgoing.data, app.hashlib.sha256).hexdigest()
+                self.assertEqual(headers['x-sync-signature'], expected)
+                return io.BytesIO(b'{"published":true}')
+
+            with mock.patch.object(app, 'CLOUD_SYNC_KEY', key), mock.patch.object(app.urllib.request, 'urlopen', open_request):
+                self.assertTrue(app.publish_cloud_snapshot(payload))
 
 
 if __name__ == '__main__':

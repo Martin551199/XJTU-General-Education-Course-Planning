@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  background: #f4f1ea;
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+html, body { width: 100%; min-height: 100%; margin: 0; }
+body { overflow: hidden; }
+.planner-shell { position: fixed; inset: 0; background: #f4f1ea; }
+.planner-frame { width: 100%; height: 100%; border: 0; background: #f4f1ea; }
+.noscript-message { margin: 2rem; color: #20394e; font-size: 1rem; }
+.noscript-message a { margin-left: .35rem; color: #a5303a; }

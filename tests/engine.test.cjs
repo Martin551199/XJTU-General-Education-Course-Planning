@@ -1,6 +1,6 @@
 const test=require('node:test'), assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
-const P=require('../dist/engine.js');
-const DATA=JSON.parse(fs.readFileSync(path.join(__dirname,'../dist/data/catalog.json'),'utf8'));
+const P=require('../dist/client/engine.js');
+const DATA=JSON.parse(fs.readFileSync(path.join(__dirname,'../dist/client/data/catalog.json'),'utf8'));
 const cs=DATA.courses.map(P.prepare);
 const state=()=>({cohort:2026,target:2,completed:[],busy:[],retained:[],respectSiteConflict:true,avoidNegative:true,allowPractice:false});
 const c=(name,module,type='elective')=>({code:name,name,module,type,credits:2,coreGroups:type==='core'?['创新类']:[],entrepreneurship:false});

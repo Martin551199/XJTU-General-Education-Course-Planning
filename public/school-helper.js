@@ -21,6 +21,7 @@ function xjtuSyncHelper(plannerOrigin,desktopMode){
   const num=value=>value===null||value===undefined||value===''?null:(Number.isFinite(Number(value))?Number(value):null);
   const place=value=>{const out=[];for(const line of String(value||'').split(/<br\s*\/?\s*>|\r?\n/i)){let current='';for(const part of line.split(/[,，]/)){if(/星期/.test(current)&&/^\s*\d.*周/.test(part)){out.push(plain(current));current=part;}else current+=(current?',':'')+part;}if(current.trim())out.push(plain(current));}return out;};
   const request=param=>new Promise((resolve,reject)=>{const t=setTimeout(()=>{pendingRequest?.abort?.();reject(Error('课程查询超时，请稍后重试'));},25000);try{pendingRequest=window.queryPublicCourse(param);pendingRequest.done(r=>{clearTimeout(t);resolve(r);}).fail(()=>{clearTimeout(t);reject(Error('课程查询失败，请确认官方登录仍有效'));});}catch{clearTimeout(t);reject(Error('官方查询接口不可用，请刷新官方页面后重试'));}});
+  const cachedDetails=window.__xjtuPlannerDetailCache&&typeof window.__xjtuPlannerDetailCache==='object'?window.__xjtuPlannerDetailCache:null;
   function row(r,page){const code=plain(r.courseNumber),index=plain(r.courseIndex),enrolled=num(r.numberOfFirstVolunteer),capacity=num(r.classCapacity),type=plain(r.publicCourseTypeName);if(!/^[A-Z]+\d+$/.test(code)||!/^\d+$/.test(index)||capacity===null||!['基础通识类核心课','基础通识类选修课'].includes(type))throw Error('官方返回的课程格式已改变，请勿覆盖原数据');return {id:code+'['+index+']',code,name:plain(r.courseName),teachers:plain(r.teacherName),type:type.includes('核心')?'core':'elective',module:plain(r.courseSection),credits:num(r.credit),capacity,enrolled,full:String(r.isFull)==='1'||enrolled!==null&&enrolled>=capacity,scheduleText:place(r.teachingPlace),remarks:String(r.isHasExpTime)==='1'?['另有未排定实验或实践，请联系教师确认']:[],hours:plain(r.hours),sourcePage:page,department:'',exam:'',detailText:'',detailFresh:false};}
   async function detailFetch(code){
     const controller=new AbortController(),t=setTimeout(()=>controller.abort(),12000);
@@ -56,23 +57,25 @@ function xjtuSyncHelper(plannerOrigin,desktopMode){
       check();const param=window.buildQueryTCParam(''),query=JSON.parse(param.querySetting);
       if(query.data.teachingClassType!=='XGXK')throw Error('请先切换到“基础通识类（核心/选修）”标签');
       // Official page keeps authentication and student context; only query controls are adjusted here.
-      query.data.checkConflict='';query.data.checkCapacity='';query.data.queryContent='';query.pageSize='10';query.pageNumber='0';query.order='';
-      const startedAt=new Date().toISOString(),rows=[],seen=new Set();let total=null,pages=0;
+      query.data.checkConflict='';query.data.checkCapacity='';query.data.queryContent='';query.pageSize='100';query.pageNumber='0';query.order='';
+      const startedAt=new Date().toISOString(),rows=[],seen=new Set();let total=null,pages=0,actualPageSize=null;
       for(let page=0;page<500;page++){
         check();query.pageNumber=String(page);const response=await request({querySetting:JSON.stringify(query)});check();
         if(String(response?.code)!=='1')throw Error(String(response?.code)==='302'?'官方登录已过期，请重新登录后同步':'官方未返回有效课程列表，请稍后重试');
         const count=Number(response.totalCount);if(!Number.isInteger(count)||count<1||count>5000||!Array.isArray(response.dataList))throw Error('课程列表为空或总数无效，原数据保持不变');
         if(total!==null&&total!==count)throw Error('同步期间开课总数发生变化，请重新同步');total=count;
-        const expected=Math.min(10,total-page*10);if(response.dataList.length!==expected)throw Error('分页数量不完整，原数据保持不变');
+        if(actualPageSize===null){actualPageSize=response.dataList.length;if(actualPageSize<1)throw Error('课程列表为空，原数据保持不变');}
+        const expected=Math.min(actualPageSize,total-page*actualPageSize);if(response.dataList.length!==expected)throw Error('分页数量不完整，原数据保持不变');
         for(const raw of response.dataList){const c=row(raw,page+1);if(seen.has(c.id))throw Error('分页出现重复课程，请重新同步');seen.add(c.id);rows.push(c);}
         pages=page+1;progress('正在同步课程：'+rows.length+' / '+total+' 个教学班');
-        if(rows.length===total)break;await delay(300);
+        if(rows.length===total)break;await delay(40);
       }
       if(rows.length!==total)throw Error('未读取完整课程列表');
-      const codes=[...new Set(rows.map(c=>c.code))];let fresh=0,detailFailures=0;
-      for(let i=0;i<codes.length;i++){check();progress('课程列表已完整；正在核对详情 '+(i+1)+' / '+codes.length);const d=await detail(codes[i]);check();if(!d){detailFailures++;if(detailFailures>=3){progress('详情暂不可访问，保留已读取的完整课程列表与历史详情。');break;}}else detailFailures=0;if(d){fresh++;rows.filter(c=>c.code===codes[i]).forEach(c=>Object.assign(c,d));}await delay(150);}
+      if(cachedDetails)rows.forEach(course=>{const old=cachedDetails[course.code];if(old&&typeof old==='object')Object.assign(course,{department:plain(old.department),exam:plain(old.exam),detailText:plain(old.detailText),detailFresh:false});});
+      const codes=[...new Set(rows.map(c=>c.code))],detailCodes=cachedDetails?codes.filter(code=>!cachedDetails[code]):codes;let fresh=0,detailFailures=0;
+      for(let i=0;i<detailCodes.length;i++){check();progress('课程列表已完整；正在补取新增课程详情 '+(i+1)+' / '+detailCodes.length);const d=await detail(detailCodes[i]);check();if(!d){detailFailures++;if(detailFailures>=3){progress('新增详情暂不可访问，课程列表仍会完整更新。');break;}}else detailFailures=0;if(d){fresh++;rows.filter(c=>c.code===detailCodes[i]).forEach(c=>Object.assign(c,d));}await delay(80);}
       result={format:'xjtu-general-sync',version:1,source,complete:true,scope,startedAt,capturedAt:new Date().toISOString(),pages,total,courses:rows};
-      progress('完成：'+total+' 个教学班，'+fresh+' / '+codes.length+' 门详情已刷新。未刷新详情将在应用中明确标注。');download.hidden=false;
+      progress('完成：'+total+' 个教学班，共 '+pages+' 页；复用历史详情，仅补取 '+fresh+' / '+detailCodes.length+' 门新增课程详情。');download.hidden=false;
       send('result',{payload:result});if(!desktopMode)channelTimer=setInterval(()=>send('result',{payload:result}),1500);timer=setTimeout(()=>clearInterval(channelTimer),120000);
     }catch(e){progress(e.message||'同步失败，原数据保持不变');send('error',{message:status.textContent});}finally{detailWindow?.close();detailWindow=null;running=false;start.disabled=false;start.textContent='重新同步';}
   };

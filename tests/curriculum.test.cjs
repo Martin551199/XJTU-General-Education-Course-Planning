@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path');
-const prefix=fs.existsSync(path.join(__dirname,'../dist/engine.js'))?'../dist/':'../';
+const prefix=fs.existsSync(path.join(__dirname,'../dist/client/engine.js'))?'../dist/client/':'../public/';
 const P=require(prefix+'engine.js'),C=require(prefix+'curriculum.js');
 const rule=changes=>C.validate({...C.blank(),...changes});
 const course=(code,changes={})=>P.prepare({code,id:code+'[01]',name:code,type:'core',module:P.MODULES[0],credits:2,coreGroups:['创新类'],scheduleText:['1-16周 星期一 第1-2节'],remarks:[],remaining:30,enrolled:10,capacity:40,full:false,selected:false,siteConflict:false,reviewScore:3,reviewCount:2,...changes});
