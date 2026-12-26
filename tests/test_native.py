@@ -123,7 +123,8 @@ class NativeTests(unittest.TestCase):
         self.win.go(4)
         field = self.win.content.findChild(QLineEdit)
         t = self.win.content.findChild(QTableWidget)
-        self.assertEqual(t.rowCount(), 403)
+        self.assertEqual(t.rowCount(), len(self.m.courses))
+        self.assertEqual(t.rowCount(), 379)
         field.setText("CORE100101")
         self.assertEqual(t.rowCount(), 1)
         self.win.go(1)
@@ -257,28 +258,28 @@ class NativeTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "学校返回"):
                 merge(dict(payload, scope=scope), data, data, official=True)
-        spring = merge(
+        next_term = merge(
             dict(
                 payload,
-                scope="2026-2027学年 第二学期 1-16周兴庆校区",
-                startedAt="2026-12-26T09:00:00Z",
-                capturedAt="2026-12-26T09:05:00Z",
+                scope="2027-2028学年 第一学期 1-16周兴庆校区",
+                startedAt="2026-12-26T09:36:00Z",
+                capturedAt="2026-12-26T09:37:00Z",
             ),
             data,
             data,
             official=True,
         )
         with self.assertRaisesRegex(ValueError, "早于当前快照"):
-            merge(payload, data, spring["next"])
-        self.m.cache.write_text(json.dumps(spring["clean"]), encoding="utf8")
+            merge(payload, data, next_term["next"])
+        self.m.cache.write_text(json.dumps(next_term["clean"]), encoding="utf8")
         reloaded = Model(self.tmp.name)
         self.assertEqual(len(reloaded.courses), 1)
-        self.assertEqual(reloaded.term, "2026-2027-2")
+        self.assertEqual(reloaded.term, "2027-2028-1")
         self.assertFalse(reloaded.warnings)
         win2 = Window(reloaded)
         win2.setAttribute(Qt.WA_DontShowOnScreen)
         self.addCleanup(win2.close)
-        self.assertEqual(win2.scope.text(), "2027 春    /    兴庆校区")
+        self.assertEqual(win2.scope.text(), "2027 秋    /    兴庆校区")
         for change in [
             {"scope": "其他校区"},
             {"total": 5},
@@ -293,15 +294,15 @@ class NativeTests(unittest.TestCase):
         from desktop.sync import manage
 
         c = dict(self.m.data["courses"][0])
-        spring_payload = {
+        next_payload = {
             "courses": [c],
             "format": "xjtu-general-sync",
             "source": "https://xkfw.xjtu.edu.cn",
             "version": 1,
             "complete": True,
-            "scope": "2026-2027学年 第二学期 1-16周兴庆校区",
-            "startedAt": "2026-12-26T09:00:00Z",
-            "capturedAt": "2026-12-26T09:05:00Z",
+            "scope": "2027-2028学年 第一学期 1-16周兴庆校区",
+            "startedAt": "2026-12-26T09:36:00Z",
+            "capturedAt": "2026-12-26T09:37:00Z",
             "pages": 1,
             "total": 1,
         }
@@ -312,7 +313,7 @@ class NativeTests(unittest.TestCase):
             return QMessageBox.Yes
 
         def fake_school(win, apply):
-            apply(lambda: spring_payload, official=True)
+            apply(lambda: next_payload, official=True)
 
         with (
             patch("desktop.sync.school", fake_school),
@@ -322,8 +323,8 @@ class NativeTests(unittest.TestCase):
             limit = time.monotonic() + 10
             while self.win.pending and time.monotonic() < limit:
                 QTest.qWait(30)
-        self.assertEqual(self.m.term, "2026-2027-2")
-        self.assertEqual(self.win.scope.text(), "2027 春    /    兴庆校区")
+        self.assertEqual(self.m.term, "2027-2028-1")
+        self.assertEqual(self.win.scope.text(), "2027 秋    /    兴庆校区")
         self.assertTrue(any("切换为" in text for _, text in prompts))
 
         def click_reset():
@@ -333,15 +334,15 @@ class NativeTests(unittest.TestCase):
         with patch("desktop.sync.QMessageBox.question", fake_question):
             QTimer.singleShot(30, click_reset)
             manage(self.win)
-        self.assertEqual(self.m.term, "2026-2027-1")
-        self.assertEqual(self.win.scope.text(), "2026 秋    /    兴庆校区")
+        self.assertEqual(self.m.term, "2026-2027-2")
+        self.assertEqual(self.win.scope.text(), "2027 春    /    兴庆校区")
 
     def test_persistent_detail_cache(self):
         from desktop.sync import load_details, save_details
 
         initial = load_details(self.m)
         self.assertIn("CORE100101", initial)
-        self.assertNotIn("GNED100116", initial)
+        self.assertIn("GNED100116", initial)
         save_details(
             self.m,
             [

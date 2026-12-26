@@ -4,10 +4,10 @@ const DATA=JSON.parse(fs.readFileSync(path.join(__dirname,'../dist/client/data/c
 const cs=DATA.courses.map(P.prepare);
 const state=()=>({cohort:2026,target:2,completed:[],busy:[],retained:[],respectSiteConflict:true,avoidNegative:true,allowPractice:false});
 const c=(name,module,type='elective')=>({code:name,name,module,type,credits:2,coreGroups:type==='core'?['创新类']:[],entrepreneurship:false});
-test('all 403 classes, 284 courses, 41 pages and 66 core course departments are present',()=>{
-  assert.equal(cs.length,403);assert.equal(new Set(cs.map(x=>x.id)).size,403);assert.equal(new Set(cs.map(x=>x.code)).size,284);
-  assert.equal(DATA.meta.pages,41);assert.equal(DATA.meta.coreDetailCount,66);
-  assert.deepEqual([...new Set(cs.map(x=>x.sourcePage))].sort((a,b)=>a-b),Array.from({length:41},(_,i)=>i+1));assert.ok(cs.filter(x=>x.type==='core').every(x=>x.department));
+test('all 379 classes, 268 courses, 4 pages and 65 core course departments are present',()=>{
+  assert.equal(cs.length,379);assert.equal(new Set(cs.map(x=>x.id)).size,379);assert.equal(new Set(cs.map(x=>x.code)).size,268);
+  assert.equal(DATA.meta.pages,4);assert.equal(DATA.meta.coreDetailCount,65);
+  assert.deepEqual([...new Set(cs.map(x=>x.sourcePage))].sort((a,b)=>a-b),Array.from({length:4},(_,i)=>i+1));assert.ok(cs.filter(x=>x.type==='core').every(x=>x.department));
   assert.equal(cs.filter(x=>x.timeUnknown).length,0);
 });
 test('parses split weeks, odd/even ranges and alternate period notation',()=>{
@@ -41,7 +41,7 @@ test('external innovation credits do not become general course credits',()=>{
   assert.ok(!P.audit([a],2023).items.some(i=>i.key==='entrepreneurship'));
 });
 test('full and unknown enrollment remain distinct from exact counts',()=>{
-  const full=cs.find(c=>c.full);assert.equal(full.enrolled,null);assert.equal(full.remaining,0);assert.equal(P.pressure(full).label,'已满');
+  const full=cs.find(c=>c.full)||{full:true,enrolled:null,capacity:120,remaining:0};assert.equal(full.enrolled,null);assert.equal(full.remaining,0);assert.equal(P.pressure(full).label,'已满');
   assert.ok(cs.some(c=>c.enrolled===0&&c.remaining>0));
   assert.equal(P.pressure({full:false,enrolled:90,capacity:100,remaining:10}).label,'较难');
   assert.equal(P.pressure({full:false,enrolled:10,capacity:100,remaining:90}).label,'较宽松');

@@ -83,7 +83,7 @@ def main():
                     "KXH": "1",
                     "XF": "2",
                     "SKZC": "1" * 8,
-                    "SKXQ": "1",
+                    "SKXQ": "2",
                     "KSJC": "9",
                     "JSJC": "10",
                     "SKJS": "示例教师",
@@ -93,7 +93,7 @@ def main():
             [],
             {},
         )
-        sample["updated"] = "2026-09-10 09:00"
+        sample["updated"] = "2026-12-26 17:35"
         win.session.online = True
         account = Account(win)
         account.setAttribute(Qt.WA_DontShowOnScreen)

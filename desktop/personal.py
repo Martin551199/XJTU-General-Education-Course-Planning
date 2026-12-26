@@ -5,7 +5,7 @@ import re
 import unicodedata
 from datetime import datetime
 
-DEFAULT_TERM = "2026-2027-1"
+DEFAULT_TERM = "2026-2027-2"
 TERM = DEFAULT_TERM
 _TERM_FULL = {"1": "第一学期", "2": "第二学期", "3": "第三学期"}
 _TERM_SEASON = {"1": "秋", "2": "春", "3": "夏"}

@@ -1,11 +1,11 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const S=require('../dist/client/sync-core.js'),P=require('../dist/client/engine.js'),helper=require('../dist/client/school-helper.js');
 const base=JSON.parse(fs.readFileSync(require('node:path').join(__dirname,'../dist/client/data/catalog.json'),'utf8'));
-function packet(){return {format:S.FORMAT,version:1,source:S.SOURCE,scope:base.meta.scope,startedAt:'2026-09-09T10:00:00Z',capturedAt:'2026-09-09T10:10:00Z',pages:1,total:1,complete:true,courses:[{...base.courses.find(c=>c.enrolled!==null&&!c.full),sourcePage:1,detailFresh:false}]};}
+function packet(){return {format:S.FORMAT,version:1,source:S.SOURCE,scope:base.meta.scope,startedAt:base.meta.capturedAt,capturedAt:new Date(Date.parse(base.meta.capturedAt)+60*1000).toISOString(),pages:1,total:1,complete:true,courses:[{...base.courses.find(c=>c.enrolled!==null&&!c.full),sourcePage:1,detailFresh:false}]};}
 test('sync replaces changed capacity and schedules, adds/removes courses and recomputes reviews',()=>{
   const p=packet();p.courses[0].capacity=500;p.courses[0].enrolled=12;p.courses[0].scheduleText=['9-16周 星期一 1-2节 主楼'];
   const result=S.merge(p,base);assert.equal(result.courses.length,1);assert.equal(result.courses[0].remaining,488);assert.equal(result.meta.classes,1);assert.equal(result.courses[0].scheduleText[0],p.courses[0].scheduleText[0]);
-  assert.equal(result.courses[0].reviewScore,base.courses.find(c=>c.id===p.courses[0].id).reviewScore);assert.equal(S.diff(base.courses,result.courses).removed,402);assert.equal(S.diff(base.courses,result.courses).changed,1);
+  assert.equal(result.courses[0].reviewScore,base.courses.find(c=>c.id===p.courses[0].id).reviewScore);assert.equal(S.diff(base.courses,result.courses).removed,base.courses.length-1);assert.equal(S.diff(base.courses,result.courses).changed,1);
 });
 test('sync rejects incomplete, duplicate, malformed and foreign-origin datasets',()=>{
   for(const mutate of [p=>p.complete=false,p=>p.total=2,p=>{p.total=2;p.courses.push(p.courses[0]);},p=>p.source='https://example.org',p=>p.courses[0].capacity=-1,p=>p.courses[0].credits=null,p=>p.courses[0].scheduleText='wrong',p=>p.capturedAt='not a date']){const p=packet();mutate(p);assert.throws(()=>S.validate(p));}

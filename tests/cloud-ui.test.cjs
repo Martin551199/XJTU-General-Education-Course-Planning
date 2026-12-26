@@ -2,7 +2,7 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const S=require('../dist/client/sync-core.js');
 const base=JSON.parse(fs.readFileSync(path.join(__dirname,'../dist/client/data/catalog.json'),'utf8'));
 
-function packet(capturedAt='2026-09-10T10:10:00Z'){
+function packet(capturedAt=new Date(Date.parse(base.meta.capturedAt)+60*1000).toISOString()){
   const startedAt=new Date(Date.parse(capturedAt)-10*60*1000).toISOString();
   return {format:S.FORMAT,version:1,source:S.SOURCE,scope:base.meta.scope,startedAt,capturedAt,pages:1,total:1,complete:true,courses:[{...base.courses[0],sourcePage:1,detailFresh:false}]};
 }

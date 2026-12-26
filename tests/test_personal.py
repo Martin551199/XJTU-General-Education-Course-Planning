@@ -46,7 +46,7 @@ CURRENT = [
             SKZC="1111111100000000",
             JASMC="中3-2358",
         )
-        for d in ("1", "3")
+        for d in ("2", "5")
     ],
 ]
 PAST = "2025-2026-1"
@@ -182,22 +182,22 @@ class PersonalTests(unittest.TestCase):
         )
         self.m.state["busy"] = ["4-4-1"]
         self.m.set_school(snapshot(CURRENT, GRADES, {}, TERM))
-        spring_payload = {
+        next_payload = {
             "courses": [dict(self.m.data["courses"][0])],
             "format": "xjtu-general-sync",
             "source": "https://xkfw.xjtu.edu.cn",
             "version": 1,
             "complete": True,
-            "scope": "2026-2027学年 第二学期 1-16周兴庆校区",
-            "startedAt": "2026-12-26T09:00:00Z",
-            "capturedAt": "2026-12-26T09:05:00Z",
+            "scope": "2027-2028学年 第一学期 1-16周兴庆校区",
+            "startedAt": "2026-12-26T09:36:00Z",
+            "capturedAt": "2026-12-26T09:37:00Z",
             "pages": 1,
             "total": 1,
         }
-        merged = merge(spring_payload, self.m.bundled, self.m.data, official=True)
+        merged = merge(next_payload, self.m.bundled, self.m.data, official=True)
         self.m.cache.write_text(json.dumps(merged["clean"]), encoding="utf8")
         reloaded = Model(self.tmp.name)
-        self.assertEqual(reloaded.term, "2026-2027-2")
+        self.assertEqual(reloaded.term, "2027-2028-1")
         self.assertFalse(reloaded.warnings)
         self.assertFalse(list(reloaded.folder.glob("profile-*.bak")))
         self.assertTrue(reloaded.academic.term_mismatch)
@@ -211,7 +211,7 @@ class PersonalTests(unittest.TestCase):
         win.setAttribute(Qt.WA_DontShowOnScreen)
         win.show()
         self.addCleanup(win.close)
-        self.assertEqual(win.scope.text(), "2027 春    /    兴庆校区")
+        self.assertEqual(win.scope.text(), "2027 秋    /    兴庆校区")
         self.assertEqual(win.grid.school, {})
         d = Account(win)
         d.setAttribute(Qt.WA_DontShowOnScreen)
@@ -220,14 +220,14 @@ class PersonalTests(unittest.TestCase):
         self.assertIn("不一致", d.status.text())
         with patch.object(win.session, "refresh") as call:
             d.login.click()
-            call.assert_called_once_with(2026, "2026-2027-2")
-        spring_school = snapshot(
+            call.assert_called_once_with(2026, "2027-2028-1")
+        next_school = snapshot(
             [MATH],
             GRADES,
-            {"2026-2027-1": [{"KCM": "上学期通识", "KCH": "GNED099"}]},
-            "2026-2027-2",
+            {"2026-2027-2": [{"KCM": "上学期通识", "KCH": "GNED099"}]},
+            "2027-2028-1",
         )
-        win.session.events.put(("done", spring_school))
+        win.session.events.put(("done", next_school))
         d.poll()
         self.assertFalse(reloaded.academic.term_mismatch)
         self.assertEqual(len(reloaded.academic.current), 1)
@@ -292,10 +292,10 @@ class BrowserTests(unittest.TestCase):
                 self.assertEqual(seen.count("xscjcx.do"), 3)
                 sync()
                 self.assertEqual(seen.count("index.do"), 1)
-                spring = sync("2026-2027-2")
-                self.assertEqual(spring["term"], "2026-2027-2")
-                self.assertEqual(spring["current"], [])
-                self.assertTrue(any(c["term"] == TERM for c in spring["history"]))
+                next_data = sync("2027-2028-1")
+                self.assertEqual(next_data["term"], "2027-2028-1")
+                self.assertEqual(next_data["current"], [])
+                self.assertTrue(any(c["term"] == TERM for c in next_data["history"]))
                 broken = True
                 with self.assertRaises(BrowserError):
                     sync()
