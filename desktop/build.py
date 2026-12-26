@@ -23,14 +23,13 @@ def copy_changed(source, destination):
 
 
 def package(output: Path):
-    """Package only the runtime and notes, leaving previews and user files alone."""
+    """Package only the application executable and runtime into the portable ZIP."""
     for filename in ("修改日志.txt", "README.md"):
         shutil.copy2(ROOT / filename, output / filename)
     archive = output / f"{NAME}-Windows-x64.zip"
     tmp = archive.with_suffix(".zip.tmp")
     with ZipFile(tmp, "w", compression=ZIP_DEFLATED, compresslevel=5) as z:
-        for filename in (f"{NAME}.exe", "修改日志.txt", "README.md"):
-            z.write(output / filename, Path(NAME) / filename)
+        z.write(output / f"{NAME}.exe", Path(NAME) / f"{NAME}.exe")
         for file in (output / "_internal").rglob("*"):
             if file.is_file():
                 z.write(file, Path(NAME) / file.relative_to(output))

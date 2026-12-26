@@ -52,7 +52,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m desktop.build
 ```
 
-请先退出应用。打包会在 `output` 中更新程序、运行依赖、说明、修改日志和 `西交通识选课规划-Windows-x64.zip`，保留预览图。桌面端用 QuickJS-NG 直接执行 `public/engine.js`、`curriculum.js` 与 `sync-core.js`，通过 `desktop/bridge.js` 传递 JSON。窗口、课表、表单和文件操作均由 Qt 和 Python 实现。生成方案与同步在后台执行。默认不启动网络服务。
+请先退出应用。打包会在 `output` 中更新程序、运行依赖、说明、修改日志和仅含程序主体的 `西交通识选课规划-Windows-x64.zip`，保留预览图。桌面端用 QuickJS-NG 直接执行 `public/engine.js`、`curriculum.js` 与 `sync-core.js`，通过 `desktop/bridge.js` 传递 JSON。窗口、课表、表单和文件操作均由 Qt 和 Python 实现。生成方案与同步在后台执行。默认不启动网络服务。
 
 指南图片位于 `desktop/examples`。调整界面后可在项目根目录运行 `.venv\Scripts\python.exe -m scripts.render_guide` 重新生成，再执行桌面打包命令。脚本用临时档案和内置课程，示例不读取个人规划记录。
 
