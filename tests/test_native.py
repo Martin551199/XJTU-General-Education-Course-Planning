@@ -103,21 +103,171 @@ class NativeTests(unittest.TestCase):
         self.assertTrue(Model(self.tmp.name).state["tutorial"])
 
     def test_program_label_does_not_change_default_requirements(self):
-        def titles():
-            return [w.text() for w in self.win.content.findChildren(QLabel)]
+        def texts():
+            return [w.text() for w in self.win.content.findChildren(QLabel)] + [
+                b.text() for b in self.win.content.findChildren(QPushButton)
+            ]
 
         original = self.m.engine("audit", self.m.state)
-        for step in (1, 2):
+        self.assertEqual(self.m.program, "全校通用通识方案")
+        self.assertFalse(any("能源互联网" in i["label"] for i in original["items"]))
+        for step in (1, 2, 5, 6, 7):
             self.win.go(step)
-            self.assertNotIn("能源互联网工程", titles())
-            self.assertIsNone(self.m.state["curriculum"])
-            self.assertEqual(self.m.engine("audit", self.m.state), original)
-        self.click("更改培养方案")
-        self.assertIn("能源互联网工程", titles())
+            for t in texts():
+                self.assertNotIn("能源互联网", t)
+        self.win.go(5)
+        self.assertIn("全校通用通识方案", texts())
+
+        # Optional major preset picker retains Energy Internet Engineering on demand.
+        def choose_major():
+            d = self.app.activeModalWidget()
+            btns = [
+                b
+                for b in d.findChildren(QPushButton)
+                if b.text().strip() == "应用此模板"
+            ]
+            self.assertEqual(len(btns), 1)
+            btns[0].click()
+
+        QTimer.singleShot(30, choose_major)
+        self.click("切换专业模板")
+        self.assertEqual(self.m.program, "能源互联网工程")
+        self.assertTrue(
+            any(
+                "CORE100204" in i["label"]
+                for i in self.m.engine("audit", self.m.state)["items"]
+            )
+        )
+
+        # Restoring general scheme returns cleanly to default.
+        from PySide6.QtWidgets import QMessageBox
+
+        with patch("desktop.pages.QMessageBox.question", return_value=QMessageBox.Yes):
+            self.click("恢复通用方案")
+        self.assertIsNone(self.m.state["curriculum"])
+        self.assertEqual(self.m.program, "全校通用通识方案")
+
         self.m.state["curriculum"] = self.m.engine("blank")
         self.m.state["curriculum"]["name"] = "自定义通识要求"
         self.win.go(1)
-        self.assertIn("自定义通识要求", titles())
+        self.assertIn("自定义通识要求", texts())
+
+    def test_plan_detailed_reviews_and_exclude_course(self):
+        self.win.go(3)
+        limit = time.monotonic() + 30
+        while self.win.pending and time.monotonic() < limit:
+            QTest.qWait(50)
+        self.assertTrue(self.win.result and self.win.result["plans"])
+        first_course = self.win.plan["courses"][0]
+
+        # Open detailed reviews dialog by clicking the course title button.
+        opened_tabs = []
+
+        def inspect_detail():
+            d = self.app.activeModalWidget()
+            opened_tabs.extend(
+                b.text().strip()
+                for b in d.findChildren(QPushButton)
+                if "详细评价" in b.text() or "不想要这门课" in b.text()
+            )
+            self.click("关闭", d)
+
+        QTimer.singleShot(30, inspect_detail)
+        self.click(first_course["name"])
+        self.assertTrue(any("详细评价" in t for t in opened_tabs))
+        self.assertIn("不想要这门课", opened_tabs)
+
+        # Click "不想要这门课" directly on the plan card and verify regeneration excludes it.
+        dislike_btns = [
+            b
+            for b in self.win.content.findChildren(QPushButton)
+            if b.text().strip() == "不想要这门课"
+        ]
+        self.assertTrue(dislike_btns)
+        dislike_btns[0].click()
+        self.app.processEvents()
+        limit = time.monotonic() + 30
+        while self.win.pending and time.monotonic() < limit:
+            QTest.qWait(50)
+        self.assertTrue(
+            any(x["code"] == first_course["code"] for x in self.m.state["excluded"])
+        )
+        self.assertTrue(
+            any(
+                x["code"] == first_course["code"]
+                for x in Model(self.tmp.name).state["excluded"]
+            )
+        )
+        for plan in self.win.result["plans"]:
+            self.assertTrue(
+                all(c["code"] != first_course["code"] for c in plan["courses"])
+            )
+
+        # Restore via "全部恢复" restores eligibility cleanly.
+        self.click("全部恢复")
+        limit = time.monotonic() + 30
+        while self.win.pending and time.monotonic() < limit:
+            QTest.qWait(50)
+        self.assertEqual(self.m.state["excluded"], [])
+
+    def test_reviews_page_table_submit_and_remote_sync(self):
+        from PySide6.QtWidgets import QTextEdit
+
+        self.win.go(7)
+        tbl = self.win.content.findChild(QTableWidget)
+        self.assertEqual(tbl.rowCount(), 310)
+        search = self.win.content.findChild(QLineEdit)
+        search.setText("电磁通史")
+        self.app.processEvents()
+        self.assertGreaterEqual(tbl.rowCount(), 1)
+        search.setText("")
+        self.app.processEvents()
+
+        # Switch to submit tab and add a local review.
+        self.click("提交课程评价")
+        edits = self.win.content.findChildren(QLineEdit)
+        # First QLineEdit is search on hidden tab 0; locate form inputs by placeholder.
+        name_in = next(e for e in edits if "课程名称" in e.placeholderText())
+        code_in = next(e for e in edits if "课程号" in e.placeholderText())
+        name_in.setText("制造与社会发展")
+        code_in.setText("CORE100101")
+        self.win.content.findChild(QTextEdit).setPlainText(
+            "老师讲课清晰，平时无负担，期末论文友好。"
+        )
+        with patch("desktop.pages._show_cloud_share_dialog") as share_mock:
+            self.click("确认提交评价")
+        share_mock.assert_called_once()
+        self.assertEqual(len(self.m.local_reviews), 1)
+        tbl2 = self.win.content.findChild(QTableWidget)
+        self.assertEqual(tbl2.rowCount(), 311)
+
+        # Remote sync merges GitHub review and deduplicates the local pending copy.
+        submitted = self.m.local_reviews[0]
+        remote_payload = {
+            "version": 1,
+            "updatedAt": "2026-12-26T16:00:00Z",
+            "reviews": [
+                {
+                    "id": submitted["id"],
+                    "code": "CORE100101",
+                    "name": "制造与社会发展",
+                    "rating": "推荐",
+                    "value": 4,
+                    "comment": submitted["comment"],
+                    "createdAt": submitted["createdAt"],
+                    "source": "community",
+                    "issueNumber": 9,
+                }
+            ],
+        }
+        self.win.sync_community_reviews(manual=False, fetcher=lambda: remote_payload)
+        limit = time.monotonic() + 5
+        while self.win._reviews_busy and time.monotonic() < limit:
+            QTest.qWait(30)
+        self.app.processEvents()
+        self.assertEqual(len(self.m.local_reviews), 0)
+        self.assertEqual(self.m.review_counts()["community"], 1)
+        self.assertEqual(self.m.review_counts()["total"], 311)
 
     def test_catalog_records(self):
         self.win.go(4)

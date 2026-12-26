@@ -24,6 +24,7 @@ from desktop.guide import Guide
 from desktop.jwxt import Session
 from desktop.model import ROOT, Model
 from desktop.personal import scope_badge
+from desktop.reviews import fetch_community_reviews
 from desktop.schedule import schedule
 from desktop.tour import TourOverlay
 from desktop.ui import (
@@ -50,7 +51,7 @@ from desktop.updater import (
 )
 
 STEPS = ["安排时段", "修读记录", "选课偏好", "志愿方案"]
-TOOLS = ["课程库", "培养方案", "学分进度"]
+TOOLS = ["课程库", "培养方案", "学分进度", "评价与反馈"]
 TITLES = [
     "标记没空的时段",
     "核对修读记录",
@@ -59,6 +60,7 @@ TITLES = [
     "全部课程",
     "培养方案",
     "学分进度",
+    "评价与反馈",
 ]
 HINTS = [
     "点击或拖选课表格子，再点一次取消。留白的时段都可以排课。",
@@ -70,7 +72,7 @@ TIPS = [
     "可在左下角登录并同步课表，也可以手动拖选忙时。",
     "确认入学年份。往年课程可手动录入，本学期已选的课请按教学班添加。",
     "如果已选上 1 门，还想再选 1 门，请把本学期目标设为 2 门。",
-    "切换推荐方向查看不同组合，点击课程看评价。第二志愿可能落选，请先确认能接受第一志愿。",
+    "切换推荐方向查看不同组合，点开课程看详细评价，不喜欢的课可直接排除重排。",
 ]
 
 
@@ -221,6 +223,14 @@ class Window(QMainWindow):
         self._pending_update = None
         self._deferred_update = None
         self._update_callback = None
+        self._reviews_checked = False
+        self._reviews_busy = False
+        self._reviews_queue = queue.Queue()
+        self._reviews_timer = QTimer(self)
+        self._reviews_timer.timeout.connect(self._poll_reviews)
+        self._reviews_callback = None
+        self.review_tab = 0
+        self.review_prefill = None
         cleanup_stale_updates(self.model.folder / "updates")
         self.tour = TourOverlay(self, on_finish=self._finish_tour)
         self.go(self.s["step"])
@@ -356,6 +366,69 @@ class Window(QMainWindow):
             return
         self.check_updates(manual=False)
 
+    def _auto_sync_reviews(self):
+        if not self.isVisible() or self.testAttribute(Qt.WA_DontShowOnScreen):
+            return
+        self.sync_community_reviews(manual=False)
+
+    def sync_community_reviews(self, *, manual=False, fetcher=None, on_done=None):
+        if self._reviews_busy:
+            if on_done:
+                on_done(False, "正在同步云端评价…")
+            return
+        self._reviews_busy = True
+        self._reviews_callback = on_done
+        fetch = fetcher or fetch_community_reviews
+
+        def task():
+            try:
+                payload = fetch()
+                self._reviews_queue.put(("ok", payload, manual))
+            except Exception as exc:  # noqa: BLE001
+                self._reviews_queue.put(("error", str(exc), manual))
+
+        threading.Thread(target=task, daemon=True).start()
+        self._reviews_timer.start(80)
+
+    def _poll_reviews(self):
+        if self._reviews_queue.empty():
+            return
+        self._reviews_timer.stop()
+        self._reviews_busy = False
+        callback = self._reviews_callback
+        self._reviews_callback = None
+        kind, payload, manual = self._reviews_queue.get()
+        if kind == "error":
+            if callback:
+                callback(False, payload)
+            elif manual:
+                self.warn(payload)
+            return
+        try:
+            added, total = self.model.apply_remote_reviews(payload)
+        except Exception as exc:  # noqa: BLE001
+            if callback:
+                callback(False, str(exc))
+            elif manual:
+                self.warn(exc)
+            return
+        if added:
+            self.result = None
+        msg = (
+            f"已从 GitHub 同步社区评价（新增 {added} 条，共 {total} 条）"
+            if added
+            else f"已从 GitHub 同步社区评价（共 {total} 条，暂无新增）"
+        )
+        if callback:
+            callback(True, msg)
+        if self.page == 7 or (added and self.page in (3, 4)):
+            self.go(self.page)
+
+    def open_review_form(self, prefill=None):
+        self.review_tab = 1
+        self.review_prefill = dict(prefill) if prefill else None
+        self.go(7)
+
     def check_updates(self, *, manual=False, fetcher=None, parent=None, on_done=None):
         if self._update_busy:
             if on_done:
@@ -417,6 +490,10 @@ class Window(QMainWindow):
             self._update_checked = True
             if not self.testAttribute(Qt.WA_DontShowOnScreen):
                 QTimer.singleShot(1500, self._auto_check_update)
+        if not self._reviews_checked:
+            self._reviews_checked = True
+            if not self.testAttribute(Qt.WA_DontShowOnScreen):
+                QTimer.singleShot(1900, self._auto_sync_reviews)
 
     def open_guide(self):
         if self.manual is None:
@@ -459,7 +536,7 @@ class Window(QMainWindow):
                 number(j + 1, i == j, j < self.s["step"])
                 if j < 4
                 else icon(
-                    ["search", "book", "chart"][j - 4],
+                    ["search", "book", "chart", "review"][j - 4],
                     "white" if i == j else INK,
                 )
             )
@@ -471,8 +548,9 @@ class Window(QMainWindow):
             if i < 4
             else [
                 "查询教学班、余量和民间评价。双击任意一行查看明细与排除原因。",
-                "确认专业与年级，或按学院文件自定义通识要求。修改后会重新计算学分和志愿。",
+                "默认使用全校通用通识方案，也可切换专业模板或按学院文件自定义。",
                 "仅统计已经修完的课程。在修课与推荐志愿不计入当前学分。",
+                "查看全部课程评分与评价来源表，或在页内提交通识课评价并从 GitHub 自动同步。",
             ][i - 4]
         )
         self.guide.setVisible(i < 4 and self.s["tutorial"])
@@ -506,6 +584,7 @@ class Window(QMainWindow):
             pages.catalog,
             pages.curriculum,
             pages.audit,
+            pages.reviews_page,
         ][i](self)
         self.l.insertWidget(3, self.content, 1)
 
@@ -546,6 +625,7 @@ class Window(QMainWindow):
             event.ignore()
             return
         self._update_timer.stop()
+        self._reviews_timer.stop()
         self.session.close()
         super().closeEvent(event)
 

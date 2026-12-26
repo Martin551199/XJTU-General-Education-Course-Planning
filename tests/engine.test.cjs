@@ -33,7 +33,8 @@ test('core category overlap never double counts a single course',()=>{
   const a={...c('A',P.MODULES[4],'core'),coreGroups:['经管类','创新类']};
   let r=P.audit([a]);assert.equal(Object.values(r.groups).reduce((s,v)=>s+v,0),2);
   const b={...c('B',P.MODULES[0],'core')},d={...c('D',P.MODULES[2],'core'),coreGroups:['艺术类']};
-  r=P.audit([a,b,d]);assert.deepEqual(r.groups,{'经管类':2,'艺术类':2,'创新类':2});assert.equal(r.energy,false);assert.equal(r.complete,false);
+  r=P.audit([a,b,d]);assert.deepEqual(r.groups,{'经管类':2,'艺术类':2,'创新类':2});assert.equal(r.complete,false);
+  assert.ok(!r.items.some(i=>i.key==='energy'||i.label.includes('能源互联网')));
 });
 test('external innovation credits do not become general course credits',()=>{
   const a={...c('电子系统创新设计与实践','', 'external'),entrepreneurship:true};
@@ -68,4 +69,12 @@ test('blocking every semester slot yields no falsely feasible plan',()=>{
 });
 test('one retained course with total target one produces no extra wishes',()=>{
   const s=state();s.target=1;s.retained=[cs.find(c=>!P.eligible(c,state(),cs).length).id];assert.equal(P.generate(s,cs).plans.length,0);
+});
+test('manually excluded courses are filtered from eligible and generated plans',()=>{
+  const first=P.generate(state(),cs).plans[0].courses[0];
+  const s={...state(),excluded:[{code:first.code,name:first.name}]};
+  assert.ok(P.eligible(first,s,cs).includes('已手动排除（不想要）'));
+  const next=P.generate(s,cs);
+  assert.ok(next.plans.length>=1);
+  for(const p of next.plans)assert.ok(p.courses.every(x=>x.code!==first.code));
 });

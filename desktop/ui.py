@@ -44,6 +44,11 @@ QPushButton#dismiss {background:white; border-color:#ccc; padding:6px 11px;}
 QPushButton#dismiss:hover {border-color:#333;}
 QPushButton#remove {background:#e7e7e7; color:#ae2118; border-color:#e7e7e7; padding:5px 9px;}
 QPushButton#remove:hover {background:#fbe4e2; border-color:#e7c3c0;}
+QPushButton#courseTitle {text-align:left; background:transparent; color:#121212; border:none; padding:2px 0px; font-size:17px; font-weight:700;}
+QPushButton#courseTitle:hover {color:#d52318;}
+QPushButton#courseTitle:focus {color:#d52318;}
+QPushButton#chip {background:#fff; color:#121212; border:1px solid #cfcfcf; font-size:12px; font-weight:400; padding:4px 9px;}
+QPushButton#chip:hover {background:#fbe4e2; color:#ae2118; border-color:#e7c3c0;}
 QPushButton#nav {text-align:left; color:#1a1a1a; background:#efefef; border:1px solid #efefef; font-size:15px; padding:11px 13px; font-weight:400;}
 QPushButton#nav:hover {background:#e2e2e2; border-color:#e2e2e2; border-left-color:#d52318;}
 QPushButton#nav:checked {background:#151515; border-color:#151515; color:white; font-weight:700;}
@@ -107,6 +112,8 @@ PATHS = {
     "settings": "M3 7H7M11 7H21M3 17H13M17 17H21M11 7A2 2 0 1 1 7 7A2 2 0 1 1 11 7M17 17A2 2 0 1 1 13 17A2 2 0 1 1 17 17",
     "calendar": "M5 5H19Q21 5 21 7V19Q21 21 19 21H5Q3 21 3 19V7Q3 5 5 5M7 3V7M17 3V7M3 10H21M8 15L11 18L16 13",
     "user": "M20 21V19A4 4 0 0 0 16 15H8A4 4 0 0 0 4 19V21M12 11A4 4 0 1 0 12 3A4 4 0 1 0 12 11",
+    "review": "M4 5H20V16H9L4 20V5M8 9H16M8 12.5H13",
+    "external": "M14 4H20V10M20 4L11 13M18 14V19H5V6H10",
 }
 
 

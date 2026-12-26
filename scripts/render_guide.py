@@ -55,7 +55,7 @@ def main():
                 break
             QTest.qWait(50)
         assert win.result and win.result["plans"]
-        capture(4, 230)
+        capture(4, 256)
         win.go(4)
         win.content.findChild(QLineEdit).setText("CORE100103")
         capture(5, 282)
@@ -63,6 +63,8 @@ def main():
         capture(6, 250)
         win.go(6)
         capture(7, 215)
+        win.go(7)
+        capture(8, 355)
         sample = snapshot(
             [
                 {
@@ -101,7 +103,7 @@ def main():
         account.show()
         QTest.qWait(100)
         if not account.grab(QRect(0, 0, account.width(), 410)).save(
-            str(folder / "8.png")
+            str(folder / "9.png")
         ):
             raise RuntimeError("Cannot save account example")
         account.accept()

@@ -50,15 +50,15 @@ def make_portable_zip(path: Path, *, nested=True, exe_bytes=b"NEW_EXE", inner="n
 
 class UpdaterLogicTests(unittest.TestCase):
     def test_version_comparison_and_url_allowlist(self):
-        self.assertEqual(APP_VERSION, "2.1.0")
-        self.assertFalse(is_newer("v2.1.0", "2.1.0"))
-        self.assertFalse(is_newer("2.0.9", "2.1.0"))
-        self.assertFalse(is_newer("v2.1.0-beta.1", "2.1.0"))
-        self.assertTrue(is_newer("v2.1.1", "2.1.0"))
-        self.assertTrue(is_newer("2.2.0", "2.1.0"))
-        self.assertTrue(is_newer("v2.10.0", "2.2.0"))
-        self.assertTrue(is_newer("v2.2.0-rc.1", "2.1.0"))
-        self.assertFalse(is_newer("invalid-tag", "2.1.0"))
+        self.assertEqual(APP_VERSION, "2.2.0")
+        self.assertFalse(is_newer("v2.2.0", "2.2.0"))
+        self.assertFalse(is_newer("2.1.9", "2.2.0"))
+        self.assertFalse(is_newer("v2.2.0-beta.1", "2.2.0"))
+        self.assertTrue(is_newer("v2.2.1", "2.2.0"))
+        self.assertTrue(is_newer("2.3.0", "2.2.0"))
+        self.assertTrue(is_newer("v2.10.0", "2.3.0"))
+        self.assertTrue(is_newer("v2.3.0-rc.1", "2.2.0"))
+        self.assertFalse(is_newer("invalid-tag", "2.2.0"))
 
         self.assertTrue(
             is_allowed_github_url("https://api.github.com/repos/a/b/releases/latest")
@@ -328,13 +328,13 @@ class UpdaterGuiTests(unittest.TestCase):
         self.app.processEvents()
         self.addCleanup(self.win.close)
 
-    def _sample_release(self, version="2.2.0"):
+    def _sample_release(self, version="2.3.0"):
         return ReleaseInfo(
             tag=f"v{version}",
             version=version,
             title=f"v{version}",
             notes="1. 新增自动更新\n2. 修复若干问题",
-            html_url="https://github.com/Martin551199/XJTU-General-Education-Course-Planning/releases/tag/v2.2.0",
+            html_url=f"https://github.com/Martin551199/XJTU-General-Education-Course-Planning/releases/tag/v{version}",
             published_at="2026-12-27T08:00:00Z",
             asset_name=ASSET_NAME,
             download_url=f"https://github.com/Martin551199/XJTU-General-Education-Course-Planning/releases/download/v{version}/{ASSET_NAME}",
@@ -348,7 +348,7 @@ class UpdaterGuiTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_auto_check_defers_for_tour_and_respects_skipped_version(self):
-        release = self._sample_release("2.2.0")
+        release = self._sample_release("2.3.0")
         prompted = []
         with patch.object(
             self.win,
@@ -361,17 +361,17 @@ class UpdaterGuiTests(unittest.TestCase):
             # Deferred while tour is open; header badge is already available.
             self.assertEqual(prompted, [])
             self.assertTrue(self.win.update_button.isVisible())
-            self.assertEqual(self.win.update_button.text(), "更新 v2.2.0")
+            self.assertEqual(self.win.update_button.text(), "更新 v2.3.0")
 
             # Finishing tour triggers the deferred update prompt.
             self.win.tour.skip_btn.click()
             QTest.qWait(220)
-            self.assertEqual(prompted, ["2.2.0"])
+            self.assertEqual(prompted, ["2.3.0"])
 
             # Skipping this version persists to profile.json and suppresses auto prompts.
             dlg = UpdateDialog(self.win, release, install_dir=None)
             dlg.skip_btn.click()
-            self.assertEqual(Model(self.tmp.name).state["skippedVersion"], "2.2.0")
+            self.assertEqual(Model(self.tmp.name).state["skippedVersion"], "2.3.0")
             self.assertFalse(self.win.update_button.isVisible())
 
             prompted.clear()
@@ -382,7 +382,7 @@ class UpdaterGuiTests(unittest.TestCase):
             # Manual check still surfaces the skipped version.
             self.win.check_updates(manual=True, fetcher=lambda: release)
             self._wait_update_done()
-            self.assertEqual(prompted, ["2.2.0"])
+            self.assertEqual(prompted, ["2.3.0"])
 
     def test_manual_up_to_date_and_error_handling(self):
         same = self._sample_release(APP_VERSION)

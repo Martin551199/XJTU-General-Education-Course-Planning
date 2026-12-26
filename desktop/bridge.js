@@ -34,9 +34,11 @@ const actions = {
   },
   validate: Curriculum.validate,
   blank: Curriculum.blank,
+  presets: () => Curriculum.PRESETS,
+  attachReviews: ({data, reviews}) => S.attachReviews(data, reviews),
   audit: s => P.audit(s.completed, s.cohort, s.curriculum),
   availability(s) {
-    const rules = s.curriculum?.required ?? [{code: 'CORE100204', name: '能源互联网'}];
+    const rules = s.curriculum?.required ?? [];
     const base = s.completed.concat(catalog.filter(c => s.retained.includes(c.id)));
     return rules.filter(r => !base.some(c => Curriculum.requiredMatch(r, c))).map(r => {
       const cs = catalog.filter(c => Curriculum.requiredMatch(r, c));

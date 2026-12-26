@@ -2,26 +2,39 @@ import re
 import unicodedata
 from copy import deepcopy
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QFileDialog,
     QHeaderView,
-    QLabel,
     QLineEdit,
     QMessageBox,
     QProgressBar,
+    QStackedWidget,
     QTextEdit,
 )
+from shiboken6 import isValid
 
 from . import forms
-from .model import PUBLIC, ROOT, TYPES, generate, rating, stamp, write_file
-from .personal import term_label
+from .model import ROOT, TYPES, generate, rating, stamp, write_file
+from .personal import term_full_label, term_label
+from .reviews import (
+    RATING_OPTIONS,
+    REVIEW_SUBMIT_ENDPOINT,
+    TENCENT_DOC_URL,
+    build_github_issue_url,
+    format_review_date,
+    format_tencent_form_text,
+    make_review_entry,
+    submit_to_endpoint,
+)
 from .schedule import Grid
 from .ui import (
     ACCENT,
+    INK,
     MUTE,
     box,
     button,
@@ -295,6 +308,51 @@ def picker(win, retained):
         forms.manual(win, jump_manual)
 
 
+def _excluded_bar(win, target_page):
+    excluded = win.s.get("excluded") or []
+    if not excluded:
+        return None
+    card, cl = box(gap=8, pad=(12, 10, 12, 10), kind="quiet")
+
+    def restore_one(item):
+        keep_tab = win.selected_plan
+        win.model.restore_excluded(item)
+        win.save()
+        win.selected_plan = keep_tab
+        win.go(target_page)
+
+    def restore_all():
+        keep_tab = win.selected_plan
+        win.model.clear_excluded()
+        win.save()
+        win.selected_plan = keep_tab
+        win.go(target_page)
+
+    cl.addWidget(
+        row(
+            label(f"已排除不想选的课程（{len(excluded)} 门）", 13, ACCENT, True),
+            (muted("点击课程标签可恢复参与推荐"), 1),
+            button("全部恢复", restore_all, "link"),
+            gap=10,
+        )
+    )
+    chunk_size = 4
+    for start in range(0, len(excluded), chunk_size):
+        chips = []
+        for item in excluded[start : start + chunk_size]:
+            text = item.get("name") or item.get("code")
+            if len(text) > 16:
+                text = text[:15] + "…"
+            chip = button(f"{text}  ×", lambda it=item: restore_one(it), "chip")
+            chip.setToolTip(
+                f"点击恢复：{item.get('name', '')} {item.get('code', '')}".strip()
+            )
+            chips.append(chip)
+        chips.append(None)
+        cl.addWidget(row(*chips, gap=6))
+    return card
+
+
 def preferences(win):
     w, l = box(gap=15, pad=(0, 6, 0, 12), kind="paper")
     l.addWidget(label("本学期一共想上几门通识课？", 18, bold=True))
@@ -336,6 +394,9 @@ def preferences(win):
 
         check.toggled.connect(change)
         l.addWidget(check)
+    ex_bar = _excluded_bar(win, target_page=2)
+    if ex_bar is not None:
+        l.addWidget(ex_bar)
     l.addWidget(box(kind="line")[0])
     l.addWidget(program(win))
     required = win.model.engine("availability", win.model.planning)
@@ -343,14 +404,73 @@ def preferences(win):
         muted(
             "待修必修课    " + "   ·   ".join(required)
             if required
-            else "没有待核对的必修课程。"
+            else "当前培养方案无待核对的指定必修通识课。"
         )
     )
     l.addStretch()
     l.addWidget(
-        muted("系统自动避开忙时、重复课程、满员教学班及无法确认时间或余量的课程。")
+        muted(
+            "系统自动避开忙时、重复课程、满员教学班、手动排除课程及无法确认时间或余量的课程。"
+        )
     )
     return scroll(w)
+
+
+def _review_source_text(r, *, multiline=False):
+    source = r.get("source", "table")
+    sep = "\n" if multiline else " · "
+    if source == "table":
+        sheet = r.get("sheet") or "工作表1"
+        row_num = r.get("row") or 0
+        pos = f"{sheet} 第 {row_num} 行" if row_num else sheet
+        return f"民间推荐表{sep}{pos}"
+    date_part = format_review_date(r.get("createdAt", ""))
+    teacher = r.get("teacher", "")
+    term = r.get("term", "")
+    issue_num = r.get("issueNumber") or 0
+    extra = " · ".join(p for p in (date_part, teacher, term) if p)
+    if source == "local":
+        head = "本机待同步"
+    elif source == "tencent":
+        head = "腾讯文档汇总"
+    else:
+        head = f"社区评价 #{issue_num}" if issue_num else "社区评价"
+    return f"{head}{sep}{extra}" if extra else head
+
+
+def _review_rating_badge(r):
+    text = r.get("rating")
+    val = r.get("value")
+    if text and val:
+        return f"{text} · {val}分"
+    if text:
+        return str(text)
+    return "未评分"
+
+
+def _review_snippet(win, c):
+    reviews = win.model.data.get("reviews", [])
+    matched = [reviews[i] for i in c.get("reviewIds", []) if 0 <= i < len(reviews)]
+    if not matched:
+        related = c.get("relatedReviewIds", [])
+        if related:
+            return f"有 {len(related)} 条近似名称参考记录，点击课程名或「查看详细评价」展开"
+        return "暂无直接评价记录 · 点击课程名可查看详情或写一条评价"
+    all_comments = [
+        re.sub(r"\s+", " ", cm.get("text", "")).strip()
+        for r in matched
+        for cm in r.get("comments", [])
+        if cm.get("text", "").strip()
+    ]
+    substantive = [
+        t for t in all_comments if not re.fullmatch(r"[蹲同求问？?！!、，,\s]+", t)
+    ]
+    sample = (substantive or all_comments or [""])[0]
+    if sample:
+        if len(sample) > 52:
+            sample = sample[:51] + "…"
+        return f"精选评价（共 {len(all_comments)} 条文字）：「{sample}」"
+    return f"共 {len(matched)} 条评价记录，点击课程名或「查看详细评价」查看完整来源"
 
 
 def plans(win):
@@ -365,13 +485,19 @@ def plans(win):
         l.addWidget(bar)
         l.addStretch()
 
+        keep_tab = win.selected_plan
+
         def ready(value):
             win.result = value
+            win.selected_plan = keep_tab
             win.go(3)
 
         data, state = win.model.data, deepcopy(win.model.planning)
         win.run(lambda: generate(data, state), ready)
         return w
+    ex_bar = _excluded_bar(win, target_page=3)
+    if ex_bar is not None:
+        l.addWidget(ex_bar)
     result = win.result
     if not result["plans"]:
         l.addStretch()
@@ -387,6 +513,7 @@ def plans(win):
         l.addStretch()
         win.next.setText("重新安排时段  ")
         return w
+    win.selected_plan = max(0, min(win.selected_plan, len(result["plans"]) - 1))
     tabs = QButtonGroup(w)
     buttons = []
     for j, plan in enumerate(result["plans"]):
@@ -401,12 +528,26 @@ def plans(win):
             + (
                 "当前只能安排一门新课"
                 if result["fallback"]
-                else "余量为采集快照，不代表录取概率"
+                else "点击课程名可看详细评价，不想要某门课可一键排除重排"
             )
         )
     )
     holder, h = box()
     l.addWidget(holder, 1)
+
+    def open_course(course):
+        keep_tab = win.selected_plan
+        changed = detail(win, course, focus_reviews=True, allow_exclude=True)
+        if changed:
+            win.selected_plan = keep_tab
+            win.go(3)
+
+    def dislike_course(course):
+        keep_tab = win.selected_plan
+        win.model.exclude_course(course)
+        win.save()
+        win.selected_plan = keep_tab
+        win.go(3)
 
     def select(index):
         if h.count():
@@ -420,11 +561,14 @@ def plans(win):
             )
         for i, c in enumerate(p["courses"]):
             card, f = box(gap=6, pad=14, kind="quiet")
+            title_btn = button(c["name"], lambda c=c: open_course(c), "courseTitle")
+            title_btn.setToolTip("点击查看该课程的详细评价与学校说明")
             f.addWidget(
                 row(
                     label(f"第 {i + 1} 志愿", 13, ACCENT, True),
-                    (label(c["name"], 17, bold=True, wrap=True), 1),
-                    button("查看详情", lambda c=c: detail(win, c), "link"),
+                    (title_btn, 1),
+                    button("查看详细评价", lambda c=c: open_course(c), "link"),
+                    button("不想要这门课", lambda c=c: dislike_course(c), "remove"),
                 )
             )
             f.addWidget(
@@ -434,6 +578,7 @@ def plans(win):
                 )
             )
             f.addWidget(muted("   /   ".join(c["scheduleText"] + c["remarks"])))
+            f.addWidget(muted(_review_snippet(win, c)))
             v.addWidget(card)
         v.addWidget(
             row(
@@ -499,55 +644,196 @@ def export(win):
             win.warn(exc)
 
 
-def detail(win, c):
-    d, l = dialog(win, c["name"], 790, 650)
-    meta = win.model.data["meta"]
-    reasons = all_reasons(win)[c["id"]]
-    lines = [
-        c["id"] + "    " + c["teachers"],
-        f"{TYPES[c['type']]}   {c['credits']} 学分   {c['module']}   {' / '.join(c['coreGroups'])}",
-        c["department"] + "    " + (c["exam"] or "考核方式未提供"),
-        "",
-        *c["scheduleText"],
-        *c["remarks"],
-        "",
-        f"已选 {c['enrolledText']}    容量 {c['capacity']}    余量 {c['remaining'] if c['remaining'] is not None else '未知'}    "
-        + win.model.engine("pressure", c),
-        "未纳入方案    " + "、".join(reasons) if reasons else "符合当前条件",
-        "课程范围    " + meta["scope"],
-        "课程采集时间    " + stamp(meta["capturedAt"]),
-        "",
-        "民间评价    " + rating(c),
-        "历史评价可能涉及不同年份和教师，仅供参考。",
-    ]
-    for key in ["reviewIds", "relatedReviewIds"]:
-        if key == "relatedReviewIds" and c[key]:
-            lines.append("近似名称的记录不计入评分")
-        for idx in c[key]:
-            r = win.model.data["reviews"][idx]
-            lines.extend(
-                [
-                    "",
-                    f"{r['name']}  ·  {r['sheet']} 第 {r['row']} 行  ·  {r['rating'] or '未评分'}",
-                ]
-            )
-            lines.extend(v["text"] + "  (" + v["cell"] + ")" for v in r["comments"])
-    lines.extend(
-        [
-            "",
-            "课程详情    "
-            + c.get("detailStatus", "内置快照")
-            + "   "
-            + stamp(c.get("detailCapturedAt") or meta["capturedAt"]),
-            c["detailText"] or "暂无课程详情",
-        ]
+def _review_card(r, *, related=False):
+    card, body = box(gap=6, pad=12, kind="quiet")
+    val = r.get("value")
+    color = ACCENT if (val is not None and val <= 2) else INK
+    badge = _review_rating_badge(r)
+    source_text = _review_source_text(r)
+    if related:
+        source_text += " · 近似名称（不计入评分）"
+    body.addWidget(
+        row(
+            label(badge, 14, color, True),
+            (label(r.get("name", ""), 14, bold=True, wrap=True), 1),
+            label(source_text, 12, MUTE),
+        )
     )
+    comments = r.get("comments") or []
+    if comments:
+        for cm in comments:
+            cell = cm.get("cell", "")
+            text = cm.get("text", "").strip()
+            if not text:
+                continue
+            body.addWidget(label(text, 14, INK, wrap=True))
+            if cell:
+                body.addWidget(label(f"来源标注：{cell}", 12, MUTE))
+    else:
+        body.addWidget(muted("该条记录仅含推荐等级，无文字评价。"))
+    return card
+
+
+def detail(win, c, *, focus_reviews=False, allow_exclude=False):
+    d, l = dialog(win, c["name"], 820, 660)
+    meta = win.model.data["meta"]
+    reviews_all = win.model.data.get("reviews", [])
+    reasons = all_reasons(win).get(c["id"], [])
+    matched = [
+        reviews_all[i] for i in c.get("reviewIds", []) if 0 <= i < len(reviews_all)
+    ]
+    related = [
+        reviews_all[i]
+        for i in c.get("relatedReviewIds", [])
+        if 0 <= i < len(reviews_all)
+    ]
+
+    summary, sl = box(gap=4, pad=(14, 10, 14, 10), kind="quiet")
+    sl.addWidget(
+        label(
+            f"{c['id']}   ·   {c['teachers']}   ·   {TYPES[c['type']]}   ·   {c['credits']:g} 学分   ·   {c['module']}",
+            14,
+            INK,
+            True,
+            wrap=True,
+        )
+    )
+    rem_text = c["remaining"] if c["remaining"] is not None else "未知"
+    sl.addWidget(
+        muted(
+            f"余量 {rem_text} / 容量 {c['capacity']}（{win.model.engine('pressure', c)}）   ·   评价 {rating(c)}"
+            + (
+                f"   ·   未纳入方案：{'、'.join(reasons)}"
+                if reasons
+                else "   ·   符合当前选课条件"
+            )
+        )
+    )
+    l.addWidget(summary)
+
+    tab_group = QButtonGroup(d)
+    rev_tab = button(f"详细评价（{len(matched)}）", kind="tab")
+    info_tab = button("课程信息与学校详情", kind="tab")
+    for idx, b in enumerate((rev_tab, info_tab)):
+        b.setCheckable(True)
+        tab_group.addButton(b, idx)
+    l.addWidget(row((rev_tab, 1), (info_tab, 1)))
+
+    stack = QStackedWidget()
+    l.addWidget(stack, 1)
+
+    # Tab 0: Structured Reviews
+    rev_box, rl = box(gap=10, pad=(2, 4, 8, 4))
+    rl.addWidget(
+        muted(
+            f"综合评分：{rating(c)}   ·   直接匹配 {len(matched)} 条记录"
+            + (f"（含 {len(related)} 条近似名称参考）" if related else "")
+            + "。历史评价来自《西交选修课民间推荐表》与社区反馈，可能涉及不同年份和教师，仅供参考。"
+        )
+    )
+    if c.get("reviewMixed"):
+        rl.addWidget(
+            label(
+                "提示：这门课同时存在推荐与避雷评价，建议结合教师与考核方式仔细阅读。",
+                13,
+                ACCENT,
+                True,
+                wrap=True,
+            )
+        )
+    for r in matched:
+        rl.addWidget(_review_card(r))
+    if related:
+        rl.addWidget(label("近似名称记录（不计入评分）", 15, bold=True))
+        for r in related:
+            rl.addWidget(_review_card(r, related=True))
+
+    jump_write = False
+
+    def go_write():
+        nonlocal jump_write
+        jump_write = True
+        d.accept()
+
+    if not matched and not related:
+        empty_card, el = box(gap=8, pad=16, kind="quiet")
+        el.addWidget(label("暂无匹配评价记录", 15, bold=True))
+        el.addWidget(
+            muted(
+                "没有评分不代表课程体验不好。如果你上过这门课，欢迎分享给后续选课的同学。"
+            )
+        )
+        el.addWidget(row(button("来写第一条评价", go_write, "add"), None))
+        rl.addWidget(empty_card)
+    rl.addStretch()
+    stack.addWidget(scroll(rev_box))
+
+    # Tab 1: Course metadata & official detailText
+    info_box, il = box(gap=8, pad=(2, 4, 2, 4))
+    lines = [
+        f"教学班与教师：{c['id']}    {c['teachers']}",
+        f"类别与模块：{TYPES[c['type']]}   {c['credits']:g} 学分   {c['module']}"
+        + (f"   ({' / '.join(c['coreGroups'])})" if c.get("coreGroups") else ""),
+        f"开课单位与考核：{c['department'] or '未提供'}    {c['exam'] or '考核方式未提供'}",
+        "上课安排：" + ("   /   ".join(c["scheduleText"]) or "未提供"),
+        *(["选课备注：" + "   /   ".join(c["remarks"])] if c.get("remarks") else []),
+        f"容量与余量：已选 {c['enrolledText']}   容量 {c['capacity']}   余量 {rem_text}   {win.model.engine('pressure', c)}",
+        "当前状态："
+        + ("未纳入方案：" + "、".join(reasons) if reasons else "符合当前条件"),
+        f"课程范围：{meta['scope']}   ·   采集时间：{stamp(meta['capturedAt'])}",
+        "",
+        "学校课程详情（"
+        + c.get("detailStatus", "内置快照")
+        + " · "
+        + stamp(c.get("detailCapturedAt") or meta["capturedAt"])
+        + "）：",
+        c["detailText"] or "暂无课程详情",
+    ]
     text = QTextEdit()
     text.setReadOnly(True)
     text.setPlainText("\n".join(lines))
-    l.addWidget(text, 1)
-    l.addWidget(row(None, button("关闭", d.accept)))
+    il.addWidget(text, 1)
+    stack.addWidget(info_box)
+
+    initial_tab = 0 if (focus_reviews or matched) else 1
+    tab_group.button(initial_tab).setChecked(True)
+    stack.setCurrentIndex(initial_tab)
+    tab_group.idClicked.connect(stack.setCurrentIndex)
+
+    excluded_changed = False
+    is_ex = win.model.is_excluded(c)
+
+    def toggle_exclude():
+        nonlocal excluded_changed
+        if is_ex:
+            win.model.restore_excluded(c)
+        else:
+            win.model.exclude_course(c)
+        win.save()
+        excluded_changed = True
+        d.accept()
+
+    footer = [button("写一条评价", go_write, "link", "review")]
+    if allow_exclude:
+        footer.append(
+            button(
+                "恢复此课程" if is_ex else "不想要这门课",
+                toggle_exclude,
+                "link" if is_ex else "remove",
+            )
+        )
+    footer.extend([None, button("关闭", d.accept)])
+    l.addWidget(row(*footer))
     d.exec()
+    if jump_write:
+        win.open_review_form(
+            {
+                "name": c["name"],
+                "code": c["code"],
+                "teacher": c.get("teachers", ""),
+            }
+        )
+    return excluded_changed
 
 
 def all_reasons(win):
@@ -602,7 +888,11 @@ def catalog(win):
 
     def open_selected():
         if t.currentRow() >= 0:
-            detail(win, found[t.currentRow()])
+            changed = detail(
+                win, found[t.currentRow()], focus_reviews=False, allow_exclude=True
+            )
+            if changed:
+                win.go(4)
 
     view = button("课程详情与评价", open_selected, "link")
 
@@ -662,7 +952,9 @@ def curriculum(win):
     def reset():
         if (
             QMessageBox.question(
-                win, "恢复预设", "恢复能源互联网工程预设？当前自定义要求将被替换。"
+                win,
+                "恢复通用方案",
+                "恢复全校通用通识方案？当前自定义或专业模板要求将被替换。",
             )
             == QMessageBox.Yes
         ):
@@ -670,24 +962,17 @@ def curriculum(win):
             win.save()
             win.go(5)
 
-    def image():
-        d, layout = dialog(win, "能源互联网工程限选要求", 850, 625)
-        img = QLabel()
-        pix = QPixmap(str(PUBLIC / "资料/基础通识类课程限选要求.jpg"))
-        img.setPixmap(pix.scaledToWidth(750, Qt.SmoothTransformation))
-        layout.addWidget(scroll(img))
-        d.exec()
-
-    l.addWidget(
-        row(
-            button("恢复专业预设", reset) if r else button("查看要求原图", image),
-            button("编辑要求" if r else "自定义培养方案", lambda: forms.editor(win)),
-            None,
-        )
+    actions = [button("切换专业模板", lambda: forms.preset_picker(win), "add")]
+    if r:
+        actions.append(button("恢复通用方案", reset))
+    actions.append(
+        button("编辑要求" if r else "自定义培养方案", lambda: forms.editor(win))
     )
+    actions.append(None)
+    l.addWidget(row(*actions))
     l.addWidget(box(kind="line")[0])
     l.addWidget(label("当前要求", 18, bold=True))
-    if r:
+    if r and r.get("base") != "general":
         l.addWidget(
             muted(
                 "每模块最多 " + str(r["maxPerModule"]) + " 门"
@@ -714,8 +999,13 @@ def curriculum(win):
                     )
                 )
     else:
+        max_mod = r["maxPerModule"] if r else 2
+        cap_hint = f"每模块最多 {max_mod} 门。" if max_mod else "每模块门数不限。"
         l.addWidget(
-            muted("每模块最多两门。核心课类别不重复计分，2024 级起另核对创新创业学分。")
+            muted(
+                cap_hint
+                + "核心课经管/艺术/创新三类单课不重复计分，2024 级起另核对创新创业学分。若本专业有额外指定通识必修课，可点「切换专业模板」或「自定义培养方案」添加。"
+            )
         )
     for item in win.model.engine("audit", win.model.planning)["items"]:
         l.addWidget(
@@ -768,9 +1058,640 @@ def audit(win):
         )
     )
     l.addWidget(
-        muted(
-            "评价来自《西交选修课民间推荐表》。历史经验与余量只作参考，最终要求以学院和教务系统为准。"
+        row(
+            (
+                muted(
+                    "评价来自《西交选修课民间推荐表》与 GitHub 社区共建评价。历史经验与余量只作参考，最终要求以学院和教务系统为准。"
+                ),
+                1,
+            ),
+            button("查看评价与反馈", lambda: win.go(7), "link", "review"),
         )
     )
     l.addStretch()
     return scroll(w)
+
+
+def review_record_detail(win, record, current_course=None):
+    d, l = dialog(win, record.get("name") or "课程评价详情", 740, 560)
+    l.addWidget(_review_card(record))
+    content, body = box(gap=8)
+    body.addWidget(
+        muted(
+            "提示：评价仅代表往年同学个人体验，不同年份、不同任课教师的作业与考核方式可能变化。"
+        )
+    )
+    if current_course:
+        body.addWidget(
+            muted(
+                f"本学期开设教学班：{current_course['id']}  ·  {current_course['teachers']}  ·  "
+                f"余量 {current_course['remaining'] if current_course['remaining'] is not None else '—'} / {current_course['capacity']}"
+            )
+        )
+    body.addStretch()
+    l.addWidget(scroll(content), 1)
+    jump_action = None
+
+    def to_write():
+        nonlocal jump_action
+        jump_action = "write"
+        d.accept()
+
+    def to_course():
+        nonlocal jump_action
+        jump_action = "course"
+        d.accept()
+
+    buttons = [button("为此课补充评价", to_write, "add")]
+    if current_course:
+        buttons.append(button("查看本学期课程详情", to_course, "link"))
+    buttons.extend([None, button("关闭", d.accept)])
+    l.addWidget(row(*buttons))
+    d.exec()
+    if jump_action == "write":
+        win.open_review_form(
+            {
+                "name": record.get("name", ""),
+                "code": record.get("code")
+                or (current_course["code"] if current_course else ""),
+                "teacher": record.get("teacher", ""),
+            }
+        )
+    elif jump_action == "course" and current_course:
+        detail(win, current_course, focus_reviews=True, allow_exclude=True)
+
+
+def _pick_course_for_review(win):
+    d, l = dialog(win, "选择要评价的通识课", 760, 520)
+    search = QLineEdit()
+    search.setPlaceholderText("输入课程名、课程号或模块（支持本学期与往期课程）")
+    l.addWidget(search)
+    t = table(["课程名", "课程号", "模块 / 类别", "状态"])
+    for idx, width in ((1, 120), (3, 100)):
+        t.horizontalHeader().setSectionResizeMode(idx, QHeaderView.Fixed)
+        t.setColumnWidth(idx, width)
+    l.addWidget(t, 1)
+    found = []
+    chosen = None
+
+    def refresh():
+        found.clear()
+        q = norm(search.text())
+        for c in win.model.known_courses:
+            if q not in norm(c["name"] + c["code"] + c["module"]):
+                continue
+            found.append(c)
+        fill(
+            t,
+            [
+                (
+                    c["name"],
+                    c["code"],
+                    f"{c['module'] or '未分类'} · {TYPES.get(c['type'], '')}",
+                    "本学期在开" if c.get("inCurrent") else "往期课程",
+                )
+                for c in found
+            ],
+        )
+        if found:
+            t.selectRow(0)
+        ok_btn.setEnabled(bool(found))
+
+    def confirm():
+        nonlocal chosen
+        if t.currentRow() >= 0:
+            chosen = found[t.currentRow()]
+            d.accept()
+
+    search.textChanged.connect(refresh)
+    t.cellDoubleClicked.connect(lambda *_: confirm())
+    ok_btn = button("选定此课", confirm, "primary")
+    l.addWidget(row(None, button("取消", d.reject), ok_btn))
+    refresh()
+    d.exec()
+    return chosen
+
+
+def _show_cloud_share_dialog(win, entry, *, relay_error=""):
+    d, l = dialog(win, "评价已保存到本机 · 同步至云端", 620, 380)
+    intro = f"《{entry['name']}》（{entry['rating']}）已立即保存到本机，并同步体现在当前课程评分与评价总表中。"
+    if relay_error:
+        intro += f"\n直连提交暂不可用（{relay_error}），你可以通过下方任一方式共享给全校同学："
+    else:
+        intro += "\n为保障仓库安全，客户端不内置 GitHub 密钥。请选择一种方式将本条评价共享到公共评价库："
+    l.addWidget(label(intro, 14, INK, wrap=True))
+
+    gh_card, ghl = box(gap=6, pad=12, kind="quiet")
+    ghl.addWidget(
+        label("方式一：提交到 GitHub（推荐，自动合入全员同步库）", 14, bold=True)
+    )
+    ghl.addWidget(
+        muted(
+            "将打开已填好规范内容的 GitHub Issue 页面，登录后点击「Submit new issue」，GitHub Actions 会在约 1 分钟内自动合入仓库，所有同学下次打开软件自动同步。"
+        )
+    )
+    gh_btn = button(
+        "打开预填的 GitHub 提交页",
+        lambda: (
+            QDesktopServices.openUrl(QUrl(build_github_issue_url(entry))),
+            d.accept(),
+        ),
+        "primary",
+        "external",
+    )
+    ghl.addWidget(row(gh_btn, None))
+    l.addWidget(gh_card)
+
+    td_card, tdl = box(gap=6, pad=12, kind="quiet")
+    tdl.addWidget(
+        label("方式二：复制内容并打开腾讯文档收集表（免 GitHub 账号）", 14, bold=True)
+    )
+    tdl.addWidget(
+        muted(
+            "自动复制本条评价内容，打开【腾讯文档】西交通识选课规划 · 通识课评价反馈表（收集表），填写提交即可，无需登录 GitHub。"
+        )
+    )
+
+    def copy_and_open_tdoc():
+        QApplication.clipboard().setText(format_tencent_form_text(entry))
+        QDesktopServices.openUrl(QUrl(TENCENT_DOC_URL))
+        QMessageBox.information(
+            d,
+            "已复制到剪贴板",
+            "已复制本条评价摘要，并正在打开腾讯文档收集表。\n按表单项填写或粘贴详细评价后点击提交即可。",
+        )
+        d.accept()
+
+    tdl.addWidget(
+        row(
+            button("复制内容并打开收集表", copy_and_open_tdoc, "add", "external"),
+            None,
+        )
+    )
+    l.addWidget(td_card)
+    l.addWidget(row(None, button("暂仅保存在本机", d.accept, "dismiss")))
+    d.exec()
+
+
+def reviews_page(win):
+    w, l = box(gap=12, pad=(0, 6, 0, 12), kind="paper")
+
+    counts = win.model.review_counts()
+    sync_info = (
+        f"共 {counts['total']} 条（原表 {counts['table']} · 社区 {counts['community']}"
+        + (f" · 本机 {counts['local']}" if counts["local"] else "")
+        + "）"
+    )
+    if win.model.reviews_synced_at:
+        sync_info += f"  ·  已同步 {win.model.reviews_synced_at}"
+
+    tab_group = QButtonGroup(w)
+    tab_table = button("评价来源总表", kind="tab")
+    tab_submit = button("提交课程评价", kind="tab")
+    for idx, b in enumerate((tab_table, tab_submit)):
+        b.setCheckable(True)
+        tab_group.addButton(b, idx)
+
+    sync_label = label(sync_info, 12, MUTE)
+    refresh_btn = button("刷新云端评价", None, "link", "data")
+    tdoc_btn = button(
+        "腾讯文档收集表",
+        lambda: QDesktopServices.openUrl(QUrl(TENCENT_DOC_URL)),
+        "link",
+        "external",
+    )
+    tdoc_btn.setToolTip(TENCENT_DOC_URL)
+
+    def trigger_sync():
+        refresh_btn.setEnabled(False)
+        refresh_btn.setText("同步中…")
+
+        def done(ok, message):
+            if isValid(refresh_btn):
+                refresh_btn.setEnabled(True)
+                refresh_btn.setText("刷新云端评价")
+            if isValid(sync_label):
+                sync_label.setText(message)
+            if not ok:
+                win.warn(message)
+
+        win.sync_community_reviews(manual=True, on_done=done)
+
+    refresh_btn.clicked.connect(trigger_sync)
+    l.addWidget(row(tab_table, tab_submit, None, refresh_btn, tdoc_btn, gap=8))
+    l.addWidget(sync_label)
+
+    stack = QStackedWidget()
+    l.addWidget(stack, 1)
+
+    # ===== Tab 0: Full Reviews & Source Table =====
+    table_panel, tl = box(gap=10)
+    source_banner, sbl = box(gap=3, pad=(12, 8, 12, 8), kind="quiet")
+    sbl.addWidget(
+        muted(
+            "评价来源：《西交选修课民间推荐表》（内置 310 条原始记录，保留工作表与行号）+ GitHub 仓库社区共建评价（每次启动自动从 GitHub 同步，离线自动使用本机缓存）。双击任意行可查看全部原文。"
+        )
+    )
+    tl.addWidget(source_banner)
+
+    search_edit = QLineEdit()
+    search_edit.setPlaceholderText("搜索课程名、课程号、教师或评价关键词")
+    rating_filter = combo(
+        [
+            "全部评分",
+            "强推 (5分)",
+            "推荐 (4分)",
+            "一般 (3分)",
+            "避雷 (2分)",
+            "强避雷 (1分)",
+            "未评分 / 仅提问",
+        ]
+    )
+    source_filter = combo(
+        ["全部来源", "仅民间推荐表", "仅社区与本机评价", "仅本学期开设"]
+    )
+    tl.addWidget(row((search_edit, 1), rating_filter, source_filter, gap=7))
+
+    tbl = table(["课程名称", "评分等级", "评价内容摘要", "评价来源"])
+    for idx, width in ((1, 108), (3, 170)):
+        tbl.horizontalHeader().setSectionResizeMode(idx, QHeaderView.Fixed)
+        tbl.setColumnWidth(idx, width)
+    tbl.verticalHeader().setDefaultSectionSize(64)
+    tbl.setWordWrap(False)
+    tl.addWidget(tbl, 1)
+
+    # Index current-term courses for quick matching badges
+    by_code = {}
+    by_name = {}
+    for c in win.model.courses:
+        by_code.setdefault(c["code"].upper(), c)
+        by_name.setdefault(norm(c["name"]), c)
+
+    def match_current_course(r):
+        code = str(r.get("code") or "").upper()
+        if code and code in by_code:
+            return by_code[code]
+        return by_name.get(norm(r.get("name", "")))
+
+    shown_records = []
+    count_label = muted("")
+
+    def open_selected_record():
+        if tbl.currentRow() >= 0:
+            rec, cur = shown_records[tbl.currentRow()]
+            review_record_detail(win, rec, cur)
+
+    def write_for_selected():
+        if tbl.currentRow() >= 0:
+            rec, cur = shown_records[tbl.currentRow()]
+            win.open_review_form(
+                {
+                    "name": rec.get("name", ""),
+                    "code": rec.get("code") or (cur["code"] if cur else ""),
+                    "teacher": rec.get("teacher", ""),
+                }
+            )
+        else:
+            switch_tab(1)
+
+    view_btn = button("查看完整评价", open_selected_record, "link")
+    write_btn = button("为此课写评价", write_for_selected, "add")
+
+    rating_filter_map = {1: "强推", 2: "推荐", 3: "一般", 4: "避雷", 5: "强避雷"}
+
+    def refresh_table():
+        q = norm(search_edit.text())
+        raw_q = search_edit.text().strip().casefold()
+        rf = rating_filter.currentIndex()
+        sf = source_filter.currentIndex()
+        shown_records.clear()
+        rows_data = []
+        # Show community/local reviews first when no filter, or keep table intuitive:
+        # Community + local newest first, followed by original table order.
+        all_reviews = win.model.data.get("reviews", [])
+        ordered = [r for r in all_reviews if r.get("source", "table") != "table"][
+            ::-1
+        ] + [r for r in all_reviews if r.get("source", "table") == "table"]
+
+        for r in ordered:
+            cur = match_current_course(r)
+            src = r.get("source", "table")
+            if sf == 1 and src != "table":
+                continue
+            if sf == 2 and src == "table":
+                continue
+            if sf == 3 and not cur:
+                continue
+            if rf in rating_filter_map and r.get("rating") != rating_filter_map[rf]:
+                continue
+            if rf == 6 and r.get("rating"):
+                continue
+            comments_text = " ".join(cm.get("text", "") for cm in r.get("comments", []))
+            if raw_q:
+                hay_norm = norm(
+                    r.get("name", "")
+                    + r.get("code", "")
+                    + (cur["code"] if cur else "")
+                    + r.get("teacher", "")
+                )
+                if q not in hay_norm and raw_q not in comments_text.casefold():
+                    continue
+            shown_records.append((r, cur))
+            title_cell = r.get("name", "")
+            if cur:
+                title_cell += f"\n本学期在开 · {cur['code']}"
+            elif r.get("code"):
+                title_cell += f"\n{r['code']}"
+            cm_list = [
+                re.sub(r"\s+", " ", cm.get("text", "")).strip()
+                for cm in r.get("comments", [])
+                if cm.get("text", "").strip()
+            ]
+            if cm_list:
+                first_cm = cm_list[0]
+                if len(first_cm) > 46:
+                    first_cm = first_cm[:45] + "…"
+                summary_cell = (
+                    f"[{len(cm_list)} 条评价] {first_cm}"
+                    if len(cm_list) > 1
+                    else first_cm
+                )
+            else:
+                summary_cell = "暂无文字评价"
+            rows_data.append(
+                (
+                    title_cell,
+                    _review_rating_badge(r),
+                    summary_cell,
+                    _review_source_text(r, multiline=True),
+                )
+            )
+        fill(tbl, rows_data)
+        rated_n = sum(1 for r, _ in shown_records if r.get("rating"))
+        count_label.setText(
+            f"显示 {len(shown_records)} 条记录（已评分 {rated_n} 条 · 本学期匹配 {counts['matched']} 门课）"
+            if shown_records
+            else "没有匹配的评价记录，请更换筛选条件"
+        )
+        if shown_records:
+            tbl.selectRow(0)
+        view_btn.setEnabled(bool(shown_records))
+
+    for wgt in (rating_filter, source_filter):
+        wgt.currentIndexChanged.connect(refresh_table)
+    search_edit.textChanged.connect(refresh_table)
+    tbl.cellDoubleClicked.connect(lambda *_: open_selected_record())
+    tl.addWidget(row(count_label, None, write_btn, view_btn))
+    refresh_table()
+    stack.addWidget(table_panel)
+
+    # ===== Tab 1: Submit Course Review & Feedback =====
+    form_body, fl = box(gap=9, pad=(2, 2, 8, 8))
+    fl.addWidget(
+        muted(
+            "填写你上过的通识课评分与真实体验：提交后本机立即生效，并可同步至 GitHub 公共评价仓库（全员每次打开自动同步）或写入腾讯文档。请勿填写学号、姓名等个人隐私。"
+        )
+    )
+
+    prefill = win.review_prefill or {}
+    win.review_prefill = None
+
+    name_edit = QLineEdit(str(prefill.get("name", "")))
+    name_edit.setMaxLength(120)
+    name_edit.setPlaceholderText("输入课程名称，或点右侧按钮从课程库选择")
+    code_edit = QLineEdit(str(prefill.get("code", "")).upper())
+    code_edit.setMaxLength(40)
+    code_edit.setPlaceholderText("课程号（选填，如 CORE100101）")
+    code_edit.setFixedWidth(185)
+
+    def choose_course():
+        picked = _pick_course_for_review(win)
+        if picked:
+            name_edit.setText(picked["name"])
+            code_edit.setText(picked["code"])
+            cur = by_code.get(picked["code"].upper())
+            if cur and not teacher_edit.text().strip():
+                teacher_edit.setText(cur.get("teachers", "")[:80])
+
+    fl.addWidget(
+        row(
+            label("课程名称", 14, bold=True),
+            (name_edit, 1),
+            code_edit,
+            button("从课程库选择", choose_course, "link", "search"),
+            gap=8,
+        )
+    )
+
+    teacher_edit = QLineEdit(str(prefill.get("teacher", "")))
+    teacher_edit.setMaxLength(80)
+    teacher_edit.setPlaceholderText("任课教师（选填，便于区分同课不同老师）")
+    term_edit = QLineEdit(term_full_label(win.model.term))
+    term_edit.setMaxLength(40)
+    term_edit.setPlaceholderText("修读学期（选填）")
+    fl.addWidget(
+        row(
+            label("授课教师", 14, bold=True),
+            (teacher_edit, 1),
+            label("修读学期", 14, bold=True),
+            (term_edit, 1),
+            gap=8,
+        )
+    )
+
+    fl.addWidget(label("推荐等级", 14, bold=True))
+    rating_group = QButtonGroup(form_body)
+    rating_btns = []
+    for idx, (r_label, r_val) in enumerate(RATING_OPTIONS):
+        rb = button(f"{r_label}（{r_val}分）", kind="tab")
+        rb.setCheckable(True)
+        rb.setChecked(idx == 1)  # default: 推荐 (4)
+        rating_group.addButton(rb, idx)
+        rating_btns.append((rb, 1))
+    fl.addWidget(row(*rating_btns, gap=6))
+
+    fl.addWidget(
+        label("详细评价（考核方式 / 考勤 / 作业量 / 给分体验）", 14, bold=True)
+    )
+    comment_edit = QTextEdit()
+    comment_edit.setMinimumHeight(80)
+    comment_edit.setMaximumHeight(130)
+    comment_edit.setPlaceholderText(
+        "例如：平时不点名，只有两次小作业，期末开卷/2000字论文，老师讲课有趣，给分在 90 左右…"
+    )
+    fl.addWidget(comment_edit)
+
+    def clear_form():
+        name_edit.clear()
+        code_edit.clear()
+        teacher_edit.clear()
+        comment_edit.clear()
+        rating_group.button(1).setChecked(True)
+
+    def current_entry_or_warn():
+        checked_id = rating_group.checkedId()
+        r_label = RATING_OPTIONS[checked_id][0] if checked_id >= 0 else ""
+        try:
+            return make_review_entry(
+                name=name_edit.text(),
+                code=code_edit.text(),
+                teacher=teacher_edit.text(),
+                term=term_edit.text(),
+                rating=r_label,
+                comment=comment_edit.toPlainText(),
+            )
+        except ValueError as exc:
+            QMessageBox.warning(win, "请完善评价信息", str(exc))
+            return None
+
+    def submit_review():
+        entry = current_entry_or_warn()
+        if entry is None:
+            return
+        win.model.add_local_review(entry)
+        win.result = None
+
+        if REVIEW_SUBMIT_ENDPOINT:
+
+            def after_relay(result):
+                issue_num = result.get("issueNumber")
+                msg = (
+                    f"《{entry['name']}》（{entry['rating']}）已提交至 GitHub 仓库"
+                    + (f"（#{issue_num}）" if issue_num else "")
+                    + "，约 1 分钟后自动合入全员评价库；本机已立即生效。"
+                )
+                QMessageBox.information(win, "提交成功", msg)
+                win.review_tab = 0
+                win.go(7)
+
+            def do_post():
+                try:
+                    return ("ok", submit_to_endpoint(entry))
+                except ValueError as exc:
+                    return ("err", str(exc))
+
+            def finish(pair):
+                status_kind, data = pair
+                if status_kind == "ok":
+                    after_relay(data)
+                else:
+                    _show_cloud_share_dialog(win, entry, relay_error=data)
+                    win.review_tab = 0
+                    win.go(7)
+
+            win.run(do_post, finish)
+            return
+
+        _show_cloud_share_dialog(win, entry)
+        win.review_tab = 0
+        win.go(7)
+
+    mode_text = (
+        "当前已接入云端直交中转：确认后将自动提交至 GitHub 仓库。"
+        if REVIEW_SUBMIT_ENDPOINT
+        else "确认后本机立即生效，并可一键提交到 GitHub 自动入库或复制填入腾讯文档。"
+    )
+    fl.addWidget(
+        row(
+            (muted(mode_text), 1),
+            button("清空", clear_form, "dismiss"),
+            button("确认提交评价", submit_review, "primary"),
+        )
+    )
+
+    # Tencent Doc quick-access card
+    td_box, tdl = box(gap=6, pad=12, kind="quiet")
+    tdl.addWidget(label("在线收集表入口 · 【腾讯文档】通识课评价反馈表", 14, bold=True))
+    tdl.addWidget(
+        muted(
+            "无需 GitHub 账号，点击即可在腾讯文档收集表中提交通识课评价。如果你已在上方填好内容，可点左侧按钮复制摘要再打开收集表。"
+        )
+    )
+
+    def copy_form_to_tdoc():
+        entry = current_entry_or_warn()
+        if entry is None:
+            return
+        QApplication.clipboard().setText(format_tencent_form_text(entry))
+        QDesktopServices.openUrl(QUrl(TENCENT_DOC_URL))
+        QMessageBox.information(
+            win,
+            "已复制到剪贴板",
+            "已复制当前表单评价内容并正在打开腾讯文档收集表，粘贴填入后提交即可。",
+        )
+
+    tdl.addWidget(
+        row(
+            button("复制内容并打开收集表", copy_form_to_tdoc, "add", "external"),
+            button(
+                "直接打开收集表",
+                lambda: QDesktopServices.openUrl(QUrl(TENCENT_DOC_URL)),
+                "link",
+                "external",
+            ),
+            None,
+        )
+    )
+    fl.addWidget(td_box)
+
+    # Pending local submissions
+    if win.model.local_reviews:
+        fl.addWidget(box(kind="line")[0])
+        fl.addWidget(
+            label(
+                f"本机已保存的待同步评价（{len(win.model.local_reviews)} 条）",
+                15,
+                bold=True,
+            )
+        )
+        for item in reversed(win.model.local_reviews):
+            tile, til = box(gap=4, pad=10, kind="quiet")
+
+            def remove_local(rid=item["id"]):
+                win.model.remove_local_review(rid)
+                win.result = None
+                win.review_tab = 1
+                win.go(7)
+
+            til.addWidget(
+                row(
+                    (
+                        label(
+                            f"{item['name']}  ·  {item.get('rating', '')}",
+                            14,
+                            bold=True,
+                            wrap=True,
+                        ),
+                        1,
+                    ),
+                    button(
+                        "去 GitHub 提交",
+                        lambda it=item: QDesktopServices.openUrl(
+                            QUrl(build_github_issue_url(it))
+                        ),
+                        "link",
+                    ),
+                    button(
+                        "复制内容",
+                        lambda it=item: QApplication.clipboard().setText(
+                            format_tencent_form_text(it)
+                        ),
+                        "link",
+                    ),
+                    button("移除", remove_local, "remove"),
+                )
+            )
+            til.addWidget(muted(item.get("comment", "")))
+            fl.addWidget(tile)
+
+    fl.addStretch()
+    stack.addWidget(scroll(form_body))
+
+    def switch_tab(index):
+        win.review_tab = index
+        tab_group.button(index).setChecked(True)
+        stack.setCurrentIndex(index)
+
+    tab_group.idClicked.connect(switch_tab)
+    switch_tab(1 if win.review_tab == 1 else 0)
+    return w

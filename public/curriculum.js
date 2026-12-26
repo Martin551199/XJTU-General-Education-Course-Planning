@@ -3,12 +3,44 @@
   const MODULES=['科学探索与技术创新','全球视野与中国道路','文化传承与艺术审美','生命关怀与社会认知','哲学智慧与创新思维','经典导读与学术写作'];
   const GROUPS=['经管类','艺术类','创新类'];
   const norm=s=>String(s||'').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
+  const PRESETS=[
+    {
+      id:'general',
+      name:'全校通用通识方案',
+      summary:'适用于西安交通大学大多数本科专业：通识 12 学分（核心 6 + 选修 6）、经管/艺术/创新核心各 2 学分、覆盖至少 3 个模块、每模块最多 2 门、文化传承与经典导读各至少 1 门，2024 级起含创新创业 2 学分；无特定专业必修课。',
+      isDefault:true,
+      curriculum:null,
+    },
+    {
+      id:'energy-internet',
+      name:'能源互联网工程',
+      summary:'在全校通用通识要求基础上，增加指定必修通识课 CORE100204《能源互联网》（1 门）。',
+      isDefault:false,
+      curriculum:{
+        version:1,
+        base:'general',
+        name:'能源互联网工程',
+        total:12,
+        core:6,
+        elective:6,
+        minModules:3,
+        maxPerModule:2,
+        overlap:'exclusive',
+        categories:[],
+        required:[{code:'CORE100204',name:'能源互联网'}],
+      },
+    },
+  ];
   const blank=()=>({version:1,name:'我的培养方案',total:12,core:6,elective:6,minModules:0,maxPerModule:0,overlap:'exclusive',categories:[],required:[]});
   function validate(raw){
     if(!raw||raw.version!==1)throw Error('培养方案格式不正确');
     const text=(v,label,max=100)=>{if(typeof v!=='string'||!v.trim()||v.trim().length>max)throw Error(`${label}不能为空，且不能超过 ${max} 字`);return v.trim();};
     const number=(v,label,max=120,integer=false)=>{if(typeof v!=='number'||!Number.isFinite(v)||v<0||v>max||(integer?!Number.isInteger(v):v*2!==Math.round(v*2)))throw Error(`${label}需为 0–${max} 的${integer?'整数':'0.5 学分倍数'}`);return v;};
     const out={version:1,name:text(raw.name,'方案名称'),total:number(raw.total,'总学分'),core:number(raw.core,'核心学分'),elective:number(raw.elective,'选修学分'),minModules:number(raw.minModules,'覆盖模块数',6,true),maxPerModule:number(raw.maxPerModule,'模块门数上限',30,true),overlap:raw.overlap,categories:[],required:[]};
+    if(raw.base!==undefined&&raw.base!==null&&raw.base!==''){
+      if(raw.base!=='general')throw Error('未知的培养方案基础规则');
+      out.base='general';
+    }
     if(!['exclusive','independent'].includes(out.overlap))throw Error('请选择类别重复计分方式');
     if(!Array.isArray(raw.categories)||raw.categories.length>20||!Array.isArray(raw.required)||raw.required.length>50)throw Error('最多支持 20 个类别、50 门必修课程');
     for(const c of raw.categories){
@@ -28,7 +60,7 @@
       if(out.required.some(x=>code&&x.code===code||!code&&!x.code&&norm(x.name)===norm(name)))throw Error('必修课程不能重复');
       out.required.push({code,name});
     }
-    if(!out.total&&!out.core&&!out.elective&&!out.minModules&&!out.categories.length&&!out.required.length)throw Error('请至少填写一项学分、覆盖模块或必修课程要求');
+    if(!out.base&&!out.total&&!out.core&&!out.elective&&!out.minModules&&!out.categories.length&&!out.required.length)throw Error('请至少填写一项学分、覆盖模块或必修课程要求');
     return out;
   }
   // A supplied course code is authoritative. Names are used only for name-only rules.
@@ -62,8 +94,8 @@
     if(r.maxPerModule)for(const [m,n] of Object.entries(modules))if(n>r.maxPerModule)violations.push(`${m}已有 ${n} 门，超过 ${r.maxPerModule} 门上限`);
     const unknown=cs.filter(c=>c.type!=='external'&&!MODULES.includes(c.module));
     if(unknown.length)violations.push(`${unknown.length} 门已修课程的模块未确认`);
-    return {items,modules,core,elective,groups:{},energy:false,entrepreneurship:0,assigned,violations,complete:items.every(i=>i.current>=i.target)&&!violations.length};
+    return {items,modules,core,elective,groups:{},entrepreneurship:0,assigned,violations,complete:items.every(i=>i.current>=i.target)&&!violations.length};
   }
-  const api={blank,validate,matches,requiredMatch,audit};
+  const api={PRESETS,blank,validate,matches,requiredMatch,audit};
   if(typeof module!=='undefined')module.exports=api;else root.Curriculum=api;
 })(typeof window==='undefined'?this:window);

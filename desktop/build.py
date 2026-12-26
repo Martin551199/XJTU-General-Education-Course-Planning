@@ -22,6 +22,25 @@ def copy_changed(source, destination):
     return shutil.copy2(source, destination)
 
 
+def sync_internal(source: Path, destination: Path):
+    """Copy built _internal files and remove stale assets no longer present in the build."""
+    shutil.copytree(source, destination, dirs_exist_ok=True, copy_function=copy_changed)
+    src_internal = source / "_internal"
+    dst_internal = destination / "_internal"
+    if not dst_internal.is_dir():
+        return
+    for item in sorted(dst_internal.rglob("*"), reverse=True):
+        rel = item.relative_to(dst_internal)
+        if not (src_internal / rel).exists():
+            if item.is_file() or item.is_symlink():
+                item.unlink(missing_ok=True)
+            elif item.is_dir():
+                try:
+                    item.rmdir()
+                except OSError:
+                    pass
+
+
 def package(output: Path):
     """Package only the application executable and runtime into the portable ZIP."""
     for filename in ("修改日志.txt", "README.md"):
@@ -57,8 +76,8 @@ def build(output: Path = ROOT / "output"):
         "public/curriculum.js",
         "public/sync-core.js",
         "public/data/catalog.json",
+        "public/data/community-reviews.json",
         "public/data/history-courses.json",
-        "public/资料/基础通识类课程限选要求.jpg",
         "companion/school-helper.js",
     ]
     args = [
@@ -96,9 +115,7 @@ def build(output: Path = ROOT / "output"):
                 )
     PyInstaller.__main__.run([*args, str(ROOT / "desktop/app.py")])
     # PyInstaller clears its destination on rebuild. Stage outside the shared output.
-    shutil.copytree(
-        work / "dist" / NAME, output, dirs_exist_ok=True, copy_function=copy_changed
-    )
+    sync_internal(work / "dist" / NAME, output)
     package(output)
 
 

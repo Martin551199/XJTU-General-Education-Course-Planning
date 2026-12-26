@@ -26,15 +26,39 @@
   function overlaps(a,b){return a.day===b.day&&a.start<=b.end&&b.start<=a.end&&a.weeks.some(w=>b.weeks.includes(w));}
   function conflict(a,b){return a.sessions.some(x=>b.sessions.some(y=>overlaps(x,y)));}
   function busyConflict(c,busy){return c.sessions.some(s=>s.weeks.some(w=>range(s.start,s.end).some(p=>busy.has(`${w}-${s.day}-${p}`))));}
-  function same(a,b){return !!(a.code&&b.code&&a.code===b.code)||norm(a.name)===norm(b.name);}
+  function same(a,b){return !!(a.code&&b.code&&a.code.toUpperCase()===b.code.toUpperCase())||norm(a.name)===norm(b.name);}
+  function isExcluded(c,excluded){
+    if(!Array.isArray(excluded)||!excluded.length)return false;
+    return excluded.some(item=>{
+      if(typeof item==='string'){
+        const val=item.trim();
+        if(!val)return false;
+        return (c.code&&c.code.toUpperCase()===val.toUpperCase())||norm(c.name)===norm(val);
+      }
+      if(!item||typeof item!=='object')return false;
+      if(item.code&&c.code&&String(item.code).toUpperCase()===c.code.toUpperCase())return true;
+      return !!(item.name&&norm(item.name)===norm(c.name));
+    });
+  }
   function dedupe(cs){const out=[];for(const c of cs)if(!out.some(x=>same(x,c)))out.push(c);return out;}
   function audit(cs,cohort=2026,requirements=null){
-    if(requirements)return Curriculum.audit(dedupe(cs),requirements);
+    if(requirements&&requirements.base!=='general')return Curriculum.audit(dedupe(cs),requirements);
     cs=dedupe(cs); const modules=Object.fromEntries(MODULES.map(m=>[m,0]));
+    const r=requirements;
+    const counts=r?r.categories.map(()=>0):[],assigned=r?r.categories.map(()=>[]):[];
     let core=0,elective=0,entrepreneurship=0;
     let allocations=new Map([['0,0,0',[0,0,0]]]);
     for(const c of cs){
-      if(c.type!=='external'){if(c.module in modules)modules[c.module]++; if(c.type==='core')core+=c.credits;else elective+=c.credits;}
+      if(c.type!=='external'){
+        if(c.module in modules)modules[c.module]++;
+        if(c.type==='core')core+=c.credits;else elective+=c.credits;
+        if(r){
+          for(let i=0;i<r.categories.length;i++)if(Curriculum.matches(r.categories[i],c)){
+            counts[i]+=c.credits;assigned[i].push(c.code||c.name);
+            if(r.overlap==='exclusive')break;
+          }
+        }
+      }
       if(c.entrepreneurship)entrepreneurship+=c.credits;
       if(c.type==='core'){
         const next=new Map(allocations);
@@ -44,14 +68,26 @@
     }
     const states=[...allocations.values()].sort((a,b)=>(b[0]+b[1]+b[2])-(a[0]+a[1]+a[2])||b[0]-a[0]||b[1]-a[1]);
     const groups=Object.fromEntries(GROUPS.map((g,i)=>[g,states[0][i]]));
-    const energy=cs.some(c=>c.code==='CORE100204'||norm(c.name)==='能源互联网');
-    const items=[{key:'total',label:'通识总学分',current:core+elective,target:12,unit:'学分'}, {key:'core',label:'核心课学分',current:core,target:6,unit:'学分'},{key:'elective',label:'选修课学分',current:elective,target:6,unit:'学分'},...GROUPS.map(g=>({key:g,label:`核心 · ${g}`,current:groups[g],target:2,unit:'学分'})),{key:'modules',label:'覆盖模块',current:Object.values(modules).filter(v=>v>0).length,target:3,unit:'个'},{key:'art',label:'文化传承与艺术审美',current:modules[MODULES[2]],target:1,unit:'门'},{key:'writing',label:'经典导读与学术写作',current:modules[MODULES[5]],target:1,unit:'门'},{key:'energy',label:'CORE100204 能源互联网',current:energy?1:0,target:1,unit:'门'}];
+    const totalTarget=r?r.total:12, coreTarget=r?r.core:6, electiveTarget=r?r.elective:6, minModules=r?r.minModules:3, maxPerModule=r?r.maxPerModule:2;
+    const items=[];
+    const add=(key,label,current,target,unit='学分')=>{if(target>0)items.push({key,label,current,target,unit});};
+    add('total','通识总学分',core+elective,totalTarget);
+    add('core','核心课学分',core,coreTarget);
+    add('elective','选修课学分',elective,electiveTarget);
+    GROUPS.forEach(g=>items.push({key:g,label:`核心 · ${g}`,current:groups[g],target:2,unit:'学分'}));
+    add('modules','覆盖模块',Object.values(modules).filter(v=>v>0).length,minModules,'个');
+    items.push({key:'art',label:'文化传承与艺术审美',current:modules[MODULES[2]],target:1,unit:'门'});
+    items.push({key:'writing',label:'经典导读与学术写作',current:modules[MODULES[5]],target:1,unit:'门'});
+    if(r){
+      r.categories.forEach((c,i)=>add(`category-${i}`,c.name,counts[i],c.target));
+      r.required.forEach((c,i)=>add(`required-${i}`,`${c.code} ${c.name}`.trim(),cs.some(x=>Curriculum.requiredMatch(c,x))?1:0,1,'门'));
+    }
     if(cohort>=2024)items.push({key:'entrepreneurship',label:'创新创业课程',current:entrepreneurship,target:2,unit:'学分'});
-    const violations=Object.entries(modules).filter(([k,v])=>v>2).map(([k,v])=>`${k}已有 ${v} 门，超过两门上限`);
+    const violations=maxPerModule?Object.entries(modules).filter(([k,v])=>v>maxPerModule).map(([k,v])=>maxPerModule===2?`${k}已有 ${v} 门，超过两门上限`:`${k}已有 ${v} 门，超过 ${maxPerModule} 门上限`):[];
     const unknown=cs.filter(c=>c.type!=='external'&&!MODULES.includes(c.module));
     if(unknown.length)violations.push(`${unknown.length} 门已修课程的模块未确认`);
     const complete=items.every(i=>i.current>=i.target)&&!violations.length;
-    return {items,modules,core,elective,groups,energy,entrepreneurship,violations,complete};
+    return {items,modules,core,elective,groups,entrepreneurship,assigned,violations,complete};
   }
   function pressure(c){
     if(c.full||(c.remaining!==null&&c.remaining<=0))return {value:100,label:'已满',tone:'red'};
@@ -63,6 +99,7 @@
   function eligible(c,state,catalog){
     const past=state.completed||[], fixed=catalog.filter(x=>(state.retained||[]).includes(x.id)), base=dedupe([...past,...fixed]);
     const reasons=[];
+    if(isExcluded(c,state.excluded))reasons.push('已手动排除（不想要）');
     if(base.some(x=>same(x,c)))reasons.push('已修或本学期保留');
     if(c.selected)reasons.push('选课页已选');
     if(c.full||c.remaining===0)reasons.push('当前满员');
@@ -81,14 +118,14 @@
     return [...new Set(reasons)];
   }
   const weights={balanced:[.45,.35,.2],steady:[.25,.15,.6],reviews:[.25,.6,.15],requirements:[.7,.2,.1]};
-  const benefits=(before,after)=>after.items.reduce((s,it)=>{let old=before.items.find(x=>x.key===it.key);return s+(Math.min(it.current,it.target)-Math.min(old.current,it.target))/it.target*(it.key==='energy'||it.key.startsWith('required-')?3:1);},0);
+  const benefits=(before,after)=>after.items.reduce((s,it)=>{let old=before.items.find(x=>x.key===it.key);return s+(Math.min(it.current,it.target)-Math.min(old.current,it.target))/it.target*(it.key.startsWith('required-')?3:1);},0);
   function generate(state,catalog){
     const fixed=catalog.filter(c=>(state.retained||[]).includes(c.id));
     const prior=state.completed||[],base=dedupe([...prior,...fixed]),before=audit(base,state.cohort,state.curriculum);
     const slots=Math.max(0,Math.min(2,+state.target||2)-fixed.length);
     if(!slots)return {plans:[],eligible:0,message:'本学期保留课程已达到目标门数；可以提高目标至两门，或调整本地保留状态。'};
     const candidates=catalog.filter(c=>!eligible(c,state,catalog).length);
-    if(!candidates.length)return {plans:[],eligible:0,message:'没有符合当前条件的课程。请核对没空时段、已修记录和选课页冲突设置；满员课程可在全部课程中查看。'};
+    if(!candidates.length)return {plans:[],eligible:0,message:'没有符合当前条件的课程。请核对没空时段、已修记录、已排除课程和选课页冲突设置；满员课程可在全部课程中查看。'};
     let combinations=[];
     if(slots===1)combinations=candidates.map(c=>[c]);
     else for(let i=0;i<candidates.length;i++)for(let j=i+1;j<candidates.length;j++){
@@ -125,6 +162,6 @@
     }
     return {plans,eligible:candidates.length,combinations:combinations.length,fallback,message:fallback?'没有两门同时可行的组合，已给出一门课程方案。':'每套方案为独立选择；只提交选定方案中的一至二志愿。第二志愿仍有落选风险，余量不是录取概率。'};
   }
-  const api={MODULES,GROUPS,norm,weeks,parseSession,prepare,overlaps,conflict,busyConflict,same,dedupe,audit,pressure,eligible,generate};
+  const api={MODULES,GROUPS,norm,weeks,parseSession,prepare,overlaps,conflict,busyConflict,same,isExcluded,dedupe,audit,pressure,eligible,generate};
   if(typeof module!=='undefined')module.exports=api; else root.Planner=api;
 })(typeof window==='undefined'?this:window);

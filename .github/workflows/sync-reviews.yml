@@ -1,0 +1,108 @@
+name: Sync Course Reviews
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-course-reviews
+  cancel-in-progress: false
+
+jobs:
+  merge-review:
+    if: contains(github.event.issue.labels.*.name, 'course-review') && !contains(github.event.issue.labels.*.name, 'review-rejected')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Parse and merge review
+        id: merge
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+
+          body_file = pathlib.Path("/tmp/issue_body.txt")
+          body_file.write_text(os.environ.get("ISSUE_BODY", ""), encoding="utf-8")
+          proc = subprocess.run(
+              [
+                  sys.executable,
+                  "scripts/sync_reviews_from_issue.py",
+                  "--body-file",
+                  str(body_file),
+                  "--issue-number",
+                  os.environ.get("ISSUE_NUMBER", "0"),
+              ],
+              capture_output=True,
+              text=True,
+          )
+          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          if proc.returncode != 0:
+              err = (proc.stderr or proc.stdout or "格式校验失败").strip().replace("\n", " ")
+              out_path.write_text(f"ok=false\nerror={err}\n", encoding="utf-8")
+              sys.exit(0)
+          data = json.loads(proc.stdout.strip())
+          out_path.write_text(
+              f"ok=true\nchanged={'true' if data['changed'] else 'false'}\ntotal={data['total']}\nname={data['name']}\nrating={data['rating']}\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Commit updated community-reviews.json
+        if: steps.merge.outputs.ok == 'true' && steps.merge.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/data/community-reviews.json
+          git commit -m "chore(reviews): merge review #${{ github.event.issue.number }}"
+          git pull --rebase origin main
+          git push origin main
+
+      - name: Comment and close merged issue
+        if: steps.merge.outputs.ok == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const name = `${{ steps.merge.outputs.name }}`;
+            const rating = `${{ steps.merge.outputs.rating }}`;
+            const total = `${{ steps.merge.outputs.total }}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `已自动校验并收录 **《${name}》（${rating}）** 的评价！当前社区共建评价共 **${total}** 条，所有用户在下次打开应用时将自动同步。感谢分享！`,
+            });
+            await github.rest.issues.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              state: "closed",
+              state_reason: "completed",
+            });
+
+      - name: Notify validation error
+        if: steps.merge.outputs.ok != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const err = `${{ steps.merge.outputs.error }}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `自动收录未通过校验：${err}\n\n请保留应用生成的 \`\`\`json xjtu-review\`\`\` 代码块，或按「课程名称 / 推荐等级 / ### 详细评价」格式修改后保存，系统将自动重新校验。`,
+            });

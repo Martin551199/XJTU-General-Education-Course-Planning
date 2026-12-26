@@ -13,7 +13,7 @@
   function fill(r){for(const k of ['name','total','core','elective','minModules','maxPerModule','overlap'])$('req-'+k).value=r[k];rows=structuredClone(r.categories);drawRows();$('req-required').value=r.required.map(c=>c.code?`${c.code}${c.name?' | '+c.name:''}`:c.name).join('\n');dirty=false;}
   function read(){const r=C.blank();for(const k of ['name','overlap'])r[k]=$('req-'+k).value;for(const k of ['total','core','elective','minModules','maxPerModule'])r[k]=+$('req-'+k).value;r.categories=readRows();r.required=$('req-required').value.split('\n').map(x=>x.trim()).filter(Boolean).map(x=>{const p=x.split(/[|｜]/);if(p.length>2)throw Error('必修课程每行格式为“课程号 | 名称”');return p.length===2?{code:p[0],name:p[1]}:/^[A-Za-z]+\d[A-Za-z0-9_-]*$/.test(x)?{code:x,name:''}:{code:'',name:x};});return C.validate(r);}
   function render(){
-    const r=window.PlannerApp.requirements();$('curriculum-active').textContent=r?`正在使用：${r.name} · 自定义要求`:'正在使用：能源互联网工程 · 原始专业预设';
+    const r=window.PlannerApp.requirements();$('curriculum-active').textContent=r?`正在使用：${r.name} · 自定义/专业模板要求`:'正在使用：全校通用通识方案（默认）';
     $('curriculum-intro').textContent=r?'正在编辑已保存的自定义要求。修改后点击应用；0 表示不设该项最低要求或上限。':'以下空白模板预填总计 12、核心 6、选修 6 学分，其他限制默认关闭；请按你自己的文件修改后应用。0 表示不设该项最低要求或上限。';
     if(!dirty)fill(r||C.blank());
     const a=window.PlannerApp.degreeAudit();$('curriculum-audit').innerHTML=window.PlannerApp.auditHTML(a);
@@ -22,7 +22,7 @@
   $('curriculum-form').addEventListener('input',()=>{dirty=true;$('curriculum-feedback').textContent='有未应用的修改；当前规划仍使用已保存的要求。';});
   $('add-category').onclick=()=>{rows=readRows();if(rows.length>=20)return;rows.push({name:'',target:2,scope:'all',kind:'module',values:[]});dirty=true;drawRows();};
   $('curriculum-form').onsubmit=e=>{e.preventDefault();try{const r=read();window.PlannerApp.applyRequirements(r);dirty=false;render();$('curriculum-feedback').textContent='已应用并保存。修读进度和本学期方案已按新要求重新计算。';}catch(e){$('curriculum-feedback').textContent=e.message;}};
-  $('restore-preset').onclick=()=>{window.PlannerApp.applyRequirements(null);dirty=false;fill(C.blank());render();$('curriculum-feedback').textContent='已切回能源互联网工程预设。已修记录和时间安排已保留。';};
+  $('restore-preset').onclick=()=>{window.PlannerApp.applyRequirements(null);dirty=false;fill(C.blank());render();$('curriculum-feedback').textContent='已切回全校通用通识方案。已修记录和时间安排已保留。';};
   $('discard-requirements').onclick=()=>{dirty=false;render();$('curriculum-feedback').textContent='已撤销未应用的修改。';};
   window.CurriculumUI={render};
 })();

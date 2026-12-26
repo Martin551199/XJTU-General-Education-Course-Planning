@@ -91,8 +91,8 @@ def default_steps(win):
             pad=(4, 4),
         ),
         TourStep(
-            title="课程库、方案与学分",
-            description="随时查全校教学班与民间评价、自定义专业培养方案，或在「学分进度」核对学分缺口。",
+            title="常用工具与评价反馈",
+            description="随时查全校教学班、切换或自定义培养方案、核对学分进度，或在「评价与反馈」查看评价总表与提交反馈。",
             targets=lambda: win.nav[4:],
             preferred=("right", "bottom", "top", "left"),
             pad=(5, 4),

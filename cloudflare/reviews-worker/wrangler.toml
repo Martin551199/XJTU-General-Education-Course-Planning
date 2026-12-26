@@ -1,0 +1,6 @@
+name = "xjtu-course-reviews-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+GITHUB_REPO = "Martin551199/XJTU-General-Education-Course-Planning"

@@ -5,10 +5,17 @@ const P=require(prefix+'engine.js'),C=require(prefix+'curriculum.js');
 const rule=changes=>C.validate({...C.blank(),...changes});
 const course=(code,changes={})=>P.prepare({code,id:code+'[01]',name:code,type:'core',module:P.MODULES[0],credits:2,coreGroups:['创新类'],scheduleText:['1-16周 星期一 第1-2节'],remarks:[],remaining:30,enrolled:10,capacity:40,full:false,selected:false,siteConflict:false,reviewScore:3,reviewCount:2,...changes});
 const state=curriculum=>({curriculum,target:2,cohort:2026,completed:[],retained:[],busy:[],avoidNegative:true,allowPractice:false,respectSiteConflict:false});
-test('custom rules replace every implicit degree requirement; default preset remains intact',()=>{
+test('custom rules replace every implicit degree requirement; default preset is general and major presets remain optional',()=>{
   const a=P.audit([course('CORE1')],2026,rule({total:2,core:2,elective:0}));
   assert.equal(a.complete,true);assert.deepEqual(a.items.map(x=>x.key),['total','core']);
-  assert.ok(P.audit([],2026).items.some(x=>x.key==='energy'));
+  const general=P.audit([],2026);
+  assert.ok(!general.items.some(x=>x.key==='energy'||x.label.includes('能源互联网')));
+  const energyPreset=C.PRESETS.find(p=>p.id==='energy-internet');
+  assert.ok(energyPreset);
+  const withPreset=P.audit([],2026,C.validate(energyPreset.curriculum));
+  assert.ok(withPreset.items.some(x=>x.key==='required-0'&&x.label.includes('CORE100204')));
+  assert.ok(withPreset.items.some(x=>x.key==='经管类'));
+  assert.ok(withPreset.items.some(x=>x.key==='entrepreneurship'));
 });
 test('credits deduplicate teaching classes and exclude external credits',()=>{
   const a=P.audit([course('CORE1'),course('CORE1',{id:'CORE1[02]'}),course('EXT1',{type:'external',credits:4})],2026,rule({total:2,core:2,elective:0}));

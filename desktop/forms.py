@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -8,7 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from .model import TYPES
-from .ui import box, button, combo, dialog, label, muted, row, scroll
+from .ui import ACCENT, MUTE, box, button, combo, dialog, label, muted, row, scroll
 
 
 def spin(value, maximum=120, integer=False):
@@ -106,13 +108,84 @@ def manual(win, prefill=None):
     d.exec()
 
 
+def preset_picker(win):
+    d, l = dialog(win, "选择培养方案模板", 680, 480)
+    l.addWidget(
+        muted(
+            "默认使用全校通用通识方案；如果学院有额外专业指定必修课，可选用对应专业模板或点「自定义培养方案」自行配置。"
+        )
+    )
+    presets = win.model.presets()
+    current_name = win.model.program
+    current_is_default = win.s["curriculum"] is None
+    container, body = box(gap=10)
+
+    def apply_preset(preset):
+        raw = preset.get("curriculum")
+        if raw is None:
+            win.s["curriculum"] = None
+        else:
+            win.s["curriculum"] = win.model.engine("validate", deepcopy(raw))
+        d.accept()
+        win.save()
+        win.go(5)
+
+    for preset in presets:
+        is_active = (
+            current_is_default
+            if preset.get("isDefault")
+            else (not current_is_default and current_name == preset["name"])
+        )
+        card, cl = box(gap=6, pad=14, kind="quiet")
+        badge = (
+            label("当前使用", 12, ACCENT, True)
+            if is_active
+            else label(
+                "默认模板" if preset.get("isDefault") else "可选专业模板",
+                12,
+                MUTE,
+                True,
+            )
+        )
+        act = button(
+            "当前已选中" if is_active else "应用此模板",
+            lambda p=preset: apply_preset(p),
+            "primary" if not is_active and preset.get("isDefault") else "",
+        )
+        act.setEnabled(not is_active)
+        cl.addWidget(row((label(preset["name"], 16, bold=True), 1), badge, act))
+        cl.addWidget(muted(preset.get("summary", "")))
+        body.addWidget(card)
+
+    body.addWidget(
+        muted(
+            "提示：后续可在模板配置中继续扩充其他专业模板，也可随时在当前方案基础上自定义修改。"
+        )
+    )
+    body.addStretch()
+    l.addWidget(scroll(container), 1)
+    l.addWidget(
+        row(
+            button("自定义培养方案", lambda: (d.accept(), editor(win)), "link"),
+            None,
+            button("关闭", d.reject),
+        )
+    )
+    d.exec()
+
+
 def editor(win):
-    d, l = dialog(win, "自定义培养方案", 825, 640)
+    d, l = dialog(win, "自定义培养方案", 825, 650)
     r = win.s["curriculum"] or win.model.engine("blank")
     w, f = box(gap=13, pad=16, kind="paper")
     l.addWidget(scroll(w), 1)
     name = QLineEdit(r["name"])
     f.addWidget(row(label("方案名称"), (name, 1)))
+    base_general = QCheckBox(
+        "继承全校通用通识规则（自动包含经管/艺术/创新三类核心、文化传承与经典导读各 1 门及 2024 级创新创业 2 学分）"
+    )
+    base_general.setChecked(r.get("base") == "general")
+    f.addWidget(base_general)
     fields = {}
     for group in [
         [("total", "总学分"), ("core", "核心学分"), ("elective", "选修学分")],
@@ -210,6 +283,7 @@ def editor(win):
         draft = dict(
             version=1,
             name=name.text(),
+            base="general" if base_general.isChecked() else "",
             overlap=["exclusive", "independent"][overlap.currentIndex()],
             **{k: v.value() for k, v in fields.items()},
         )

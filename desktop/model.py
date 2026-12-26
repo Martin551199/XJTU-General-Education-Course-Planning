@@ -13,6 +13,12 @@ import quickjs
 
 from .auth import CredentialStore
 from .personal import Academic, scope_term
+from .reviews import (
+    load_cached_community,
+    load_local_reviews,
+    merge_reviews,
+    parse_community_payload,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "public"
@@ -147,6 +153,7 @@ def defaults():
         "completed": [],
         "busy": [],
         "retained": [],
+        "excluded": [],
         "avoidNegative": True,
         "allowPractice": False,
         "tutorial": True,
@@ -195,8 +202,16 @@ class Model:
         self.profile = self.folder / "profile.json"
         self.cache = self.folder / "courses.json"
         self.archive_path = self.folder / "course-archive.json"
+        self.community_reviews_path = self.folder / "community-reviews.json"
+        self.local_reviews_path = self.folder / "local-reviews.json"
         self.engine = Engine()
         self.bundled = json.loads((PUBLIC / "data/catalog.json").read_bytes())
+        self.base_reviews = list(self.bundled.get("reviews", []))
+        self.community_cache = load_cached_community(
+            self.community_reviews_path, PUBLIC / "data/community-reviews.json"
+        )
+        self.local_reviews = load_local_reviews(self.local_reviews_path)
+        self.reviews_synced_at = ""
         self.archive = {}
         self.known_courses = []
         self._load_archives()
@@ -286,6 +301,28 @@ class Model:
             isinstance(k, str) for k in out["retained"] + out["busy"]
         ):
             raise ValueError("课表记录无效")
+        clean_excluded = []
+        seen_excluded = set()
+        for item in out["excluded"]:
+            if isinstance(item, str):
+                text = item.strip()
+                if not text:
+                    continue
+                code = text.upper() if _CODE_RE.fullmatch(text.upper()) else ""
+                name = "" if code else text[:120]
+            elif isinstance(item, dict):
+                code = str(item.get("code", "")).strip().upper()[:40]
+                name = str(item.get("name", "")).strip()[:120]
+                if not code and not name:
+                    continue
+            else:
+                raise TypeError("已排除课程记录无效")
+            key = code or name.casefold()
+            if key in seen_excluded:
+                continue
+            seen_excluded.add(key)
+            clean_excluded.append({"code": code, "name": name})
+        out["excluded"] = clean_excluded
         for c in out["completed"]:
             if (
                 not c["name"].strip()
@@ -313,9 +350,20 @@ class Model:
         return self.academic.planning(self.state, self.by_id)
 
     def install(self, data):
-        result = self.engine("init", data)
-        self.data = data
-        self.term = scope_term(data["meta"]["scope"])
+        merged_reviews, remaining_local = merge_reviews(
+            self.base_reviews,
+            self.community_cache.get("reviews", []),
+            self.local_reviews,
+        )
+        if remaining_local != self.local_reviews:
+            self.local_reviews = remaining_local
+            self._save_local_reviews()
+        enriched = self.engine(
+            "attachReviews", {"data": data, "reviews": merged_reviews}
+        )
+        result = self.engine("init", enriched)
+        self.data = enriched
+        self.term = scope_term(enriched["meta"]["scope"])
         self.courses = result["courses"]
         self.by_id = {c["id"]: c for c in self.courses}
         self.modules = result["modules"]
@@ -325,12 +373,121 @@ class Model:
             self.state["school"], self.courses, self.term, self.known_courses
         )
 
+    def _save_local_reviews(self):
+        try:
+            write_file(
+                self.local_reviews_path,
+                dump({"version": 1, "reviews": self.local_reviews}),
+            )
+        except OSError:
+            pass
+
+    def rebuild_reviews(self):
+        self.install(self.data)
+
+    def apply_remote_reviews(self, payload):
+        parsed = parse_community_payload(payload)
+        old_ids = {r["id"] for r in self.community_cache.get("reviews", [])}
+        new_ids = {r["id"] for r in parsed["reviews"]}
+        self.community_cache = {
+            "version": 1,
+            "updatedAt": parsed["updatedAt"],
+            "reviews": parsed["reviews"],
+        }
+        self.reviews_synced_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+        try:
+            write_file(self.community_reviews_path, dump(self.community_cache))
+        except OSError:
+            pass
+        self.rebuild_reviews()
+        return len(new_ids - old_ids), len(parsed["reviews"])
+
+    def add_local_review(self, entry):
+        self.local_reviews = [
+            r for r in self.local_reviews if r.get("id") != entry.get("id")
+        ] + [entry]
+        self._save_local_reviews()
+        self.rebuild_reviews()
+
+    def remove_local_review(self, review_id):
+        before = len(self.local_reviews)
+        self.local_reviews = [r for r in self.local_reviews if r.get("id") != review_id]
+        if len(self.local_reviews) != before:
+            self._save_local_reviews()
+            self.rebuild_reviews()
+            return True
+        return False
+
+    def review_counts(self):
+        reviews = self.data.get("reviews", [])
+        table_n = sum(1 for r in reviews if r.get("source", "table") == "table")
+        community_n = sum(
+            1 for r in reviews if r.get("source") in ("community", "tencent")
+        )
+        local_n = sum(1 for r in reviews if r.get("source") == "local")
+        return {
+            "total": len(reviews),
+            "table": table_n,
+            "community": community_n,
+            "local": local_n,
+            "matched": self.data.get("meta", {}).get("matchedCourses", 0),
+        }
+
+    def presets(self):
+        return self.engine("presets")
+
+    def exclude_course(self, course):
+        code = str(course.get("code", "")).strip().upper()
+        name = str(course.get("name", "")).strip()
+        if not code and not name:
+            return False
+        for item in self.state["excluded"]:
+            if (code and item.get("code") == code) or (
+                not code and name and item.get("name") == name
+            ):
+                return False
+        self.state["excluded"].append({"code": code, "name": name})
+        return True
+
+    def restore_excluded(self, entry):
+        code = (
+            entry.get("code", "").strip().upper()
+            if isinstance(entry, dict)
+            else str(entry).strip().upper()
+        )
+        name = entry.get("name", "").strip() if isinstance(entry, dict) else ""
+        before = len(self.state["excluded"])
+        self.state["excluded"] = [
+            item
+            for item in self.state["excluded"]
+            if not (
+                (code and item.get("code", "").upper() == code)
+                or (name and item.get("name") == name)
+            )
+        ]
+        return len(self.state["excluded"]) != before
+
+    def clear_excluded(self):
+        if not self.state["excluded"]:
+            return False
+        self.state["excluded"] = []
+        return True
+
+    def is_excluded(self, course):
+        code = str(course.get("code", "")).strip().upper()
+        name = str(course.get("name", "")).strip()
+        return any(
+            (code and item.get("code", "").upper() == code)
+            or (name and item.get("name") == name)
+            for item in self.state["excluded"]
+        )
+
     def save(self):
         write_file(self.profile, dump(self.state))
 
     @property
     def program(self):
-        return (self.state["curriculum"] or {}).get("name", "能源互联网工程")
+        return (self.state["curriculum"] or {}).get("name", "全校通用通识方案")
 
     @property
     def fixed(self):
@@ -402,8 +559,7 @@ class Model:
         lines.extend(
             "尚缺必修  " + i["label"]
             for i in plan["after"]["items"]
-            if (i["key"] == "energy" or i["key"].startswith("required-"))
-            and not i["current"]
+            if i["key"].startswith("required-") and not i["current"]
         )
         lines.extend(
             [
