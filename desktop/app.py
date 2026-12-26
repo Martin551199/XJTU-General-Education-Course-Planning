@@ -1,0 +1,340 @@
+"""Windows desktop entry point. Run with python -m desktop.app."""
+
+import os
+import queue
+import sys
+import threading
+from pathlib import Path
+
+from PySide6.QtCore import QLockFile, QSize, Qt, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QProgressBar
+
+from desktop import pages
+from desktop.account import Account
+from desktop.guide import Guide
+from desktop.jwxt import Session
+from desktop.model import ROOT, Model
+from desktop.personal import scope_badge
+from desktop.schedule import schedule
+from desktop.ui import (
+    ACCENT,
+    INK,
+    MUTE,
+    STYLE,
+    box,
+    button,
+    icon,
+    label,
+    number,
+    row,
+    svg,
+)
+
+STEPS = ["安排时段", "修读记录", "选课偏好", "志愿方案"]
+TOOLS = ["课程库", "培养方案", "学分进度"]
+TITLES = [
+    "标记没空的时段",
+    "核对修读记录",
+    "设置选课偏好",
+    "比较志愿方案",
+    "全部课程",
+    "培养方案",
+    "学分进度",
+]
+HINTS = [
+    "点击或拖选课表格子，再点一次取消。留白的时段都可以排课。",
+    "已修课计入毕业学分，在修课占用本学期的时间和名额。没有记录可直接继续。",
+    "选择本学期总门数，确认培养方案和筛选条件，再生成志愿。",
+    "各套方案独立使用。挑选一套导出，再去学校系统核对并手动提交。",
+]
+TIPS = [
+    "可在右上角登录同步课表，也可以手动拖选忙时。",
+    "确认入学年份。往年课程可手动录入，本学期已选的课请按教学班添加。",
+    "如果已选上 1 门，还想再选 1 门，请把本学期目标设为 2 门。",
+    "切换推荐方向查看不同组合，点击课程看评价。第二志愿可能落选，请先确认能接受第一志愿。",
+]
+
+
+class Window(QMainWindow):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+        self.session = Session()
+        self.s = model.state
+        self.page = -1
+        self.result = None
+        self.selected_plan = 0
+        self.pending = None
+        self.failed = False
+        self.setWindowTitle("西交通识选课规划")
+        self.setMinimumSize(960, 680)
+        area = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1190, area.width() - 30), min(810, area.height() - 55))
+        main, layout = box(False, 0)
+        main.setObjectName("main")
+        self.setCentralWidget(main)
+        rail, l = box(gap=5, pad=(18, 26, 18, 22), kind="rail")
+        rail.setFixedWidth(216)
+        layout.addWidget(rail)
+        logo = label("")
+        logo.setPixmap(svg((ROOT / "desktop/logo.svg").read_text("utf8"), 42, 42))
+        name, n = box(gap=3)
+        n.addWidget(label("通识选课规划", 18, INK, True))
+        n.addWidget(label("西安交通大学", 12, MUTE))
+        l.addWidget(row(logo, name, None))
+        l.addSpacing(18)
+        self.nav = []
+        for i, title in enumerate(STEPS + TOOLS):
+            if i in (0, 4):
+                if i:
+                    l.addSpacing(10)
+                    l.addWidget(box(kind="line")[0])
+                    l.addSpacing(8)
+                l.addWidget(
+                    label("本学期规划" if not i else "常用工具", 13, MUTE, True)
+                )
+            b = button("   " + title, lambda i=i: self.go(i), "nav")
+            b.setCheckable(True)
+            b.setIconSize(QSize(22, 22))
+            self.nav.append(b)
+            l.addWidget(b)
+        l.addStretch()
+        l.addWidget(box(kind="rule")[0])
+        l.addWidget(label("已修学分", 13, MUTE, True))
+        self.credit = label("", 26, INK, True)
+        self.meter = QProgressBar()
+        self.meter.setTextVisible(False)
+        l.addWidget(self.credit)
+        l.addSpacing(3)
+        l.addWidget(self.meter)
+        l.addSpacing(15)
+        self.manual = None
+        self.help_button = button("   使用指南", self.open_guide, "nav", "guide")
+        self.help_button.setShortcut("F1")
+        self.help_button.setToolTip("打开图文指南  F1")
+        l.addWidget(self.help_button)
+        body, self.l = box(gap=14, pad=(30, 23, 30, 22))
+        layout.addWidget(body, 1)
+        self.index_label = label("", 34, ACCENT, True)
+        self.heading = label("", 30, bold=True)
+        self.sub = label("", 14, MUTE, wrap=True)
+        self.scope = label("", 14, INK, True)
+        self.refresh_scope()
+        self.account = button("交大账号与同步", lambda: Account(self).exec(), "add")
+        self.l.addWidget(
+            row(self.index_label, self.heading, None, self.scope, self.account, gap=16)
+        )
+        self.l.addWidget(self.sub)
+        self.guide, g = box(False, 10, (14, 5, 8, 5), "guide")
+        self.badge = label("", 13, INK, True)
+        self.tip = label("", 13, INK, wrap=True)
+        g.addWidget(self.badge)
+        g.addWidget(self.tip, 1)
+        self.skip = button("跳过引导", self.stop_tutorial, "dismiss")
+        g.addWidget(self.skip)
+        self.l.addWidget(self.guide)
+        self.content = None
+        self.saved = label("", 13, MUTE)
+        saved_icon = label("")
+        saved_icon.setPixmap(icon("save", MUTE).pixmap(17, 17))
+        self.back = button("上一步", lambda: self.go(self.page - 1))
+        self.next = button("", self.advance, "primary")
+        self.next.setLayoutDirection(Qt.RightToLeft)
+        self.next.setIconSize(QSize(19, 19))
+        self.l.addWidget(row(saved_icon, self.saved, None, self.back, self.next))
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.poll)
+        self.go(self.s["step"])
+        if self.model.warnings:
+            QTimer.singleShot(0, lambda: self.warn("\n".join(self.model.warnings)))
+
+    def refresh_scope(self):
+        scope = self.model.data["meta"]["scope"]
+        self.scope.setText(scope_badge(scope))
+        self.scope.setToolTip(scope)
+
+    def warn(self, msg):
+        QMessageBox.warning(self, "通识选课规划", str(msg))
+
+    def progress(self):
+        audit = self.model.engine("audit", self.model.planning)
+        total = (self.s["curriculum"] or {"total": 12})["total"]
+        got = audit["core"] + audit["elective"]
+        self.credit.setText(f"{got}" + (f"  /  {total}" if total else ""))
+        self.meter.setVisible(bool(total))
+        self.meter.setValue(min(100, round(100 * got / (total or 1))))
+
+    def save(self, changed=True):
+        if changed:
+            self.result = None
+            self.selected_plan = 0
+        self.progress()
+        try:
+            self.model.save()
+            self.saved.setText("已保存到本机")
+            self.failed = False
+        except OSError:
+            self.saved.setText("保存失败，请检查本机目录权限和空间")
+            self.failed = True
+        self.saved.setToolTip(str(self.model.profile))
+
+    def stop_tutorial(self):
+        self.set_tutorial(False)
+
+    def open_guide(self):
+        if self.manual is None:
+            self.manual = Guide(self)
+        else:
+            self.manual.show_topic(self.page)
+        self.manual.show()
+        self.manual.raise_()
+        self.manual.activateWindow()
+
+    def set_tutorial(self, enabled):
+        self.s["tutorial"] = enabled
+        if self.manual is not None:
+            self.manual.tutorial.setChecked(enabled)
+        self.guide.setVisible(enabled and self.page < 4)
+        self.save(False)
+
+    def advance(self):
+        if self.page >= 4:
+            self.go(self.s["step"])
+        elif self.page < 3:
+            self.go(self.page + 1)
+        elif self.result and self.result["plans"]:
+            pages.export(self)
+        else:
+            self.go(0)
+
+    def go(self, i):
+        if self.pending:
+            self.nav[i].setChecked(i == self.page)
+            return
+        self.page = i
+        if i < 4:
+            self.s["step"] = i
+        for j, b in enumerate(self.nav):
+            b.setChecked(i == j)
+            b.setIcon(
+                number(j + 1, i == j, j < self.s["step"])
+                if j < 4
+                else icon(
+                    ["search", "book", "chart"][j - 4],
+                    "white" if i == j else INK,
+                )
+            )
+        self.index_label.setVisible(i < 4)
+        self.index_label.setText(f"{i + 1:02}")
+        self.heading.setText(TITLES[i])
+        self.sub.setText(
+            HINTS[i]
+            if i < 4
+            else [
+                "查询教学班、余量和民间评价。双击任意一行查看明细与排除原因。",
+                "确认专业与年级，或按学院文件自定义通识要求。修改后会重新计算学分和志愿。",
+                "仅统计已经修完的课程。在修课与推荐志愿不计入当前学分。",
+            ][i - 4]
+        )
+        self.guide.setVisible(i < 4 and self.s["tutorial"])
+        if i < 4:
+            self.badge.setText(f"新手引导  {i + 1}/4")
+            self.tip.setText(TIPS[i])
+            self.skip.setText("完成引导" if i == 3 else "跳过引导")
+        self.back.setVisible(0 < i < 4)
+        self.next.setText(
+            [
+                "下一步  ·  修读记录",
+                "下一步  ·  选课偏好",
+                "生成志愿方案",
+                "导出当前方案",
+            ][i]
+            + "  "
+            if i < 4
+            else "返回" + STEPS[self.s["step"]] + "  "
+        )
+        self.next.setIcon(icon("save" if i == 3 else "next", "white"))
+        if self.content:
+            self.l.removeWidget(self.content)
+            self.content.hide()
+            self.content.deleteLater()
+        self.save(False)
+        self.content = [
+            schedule,
+            pages.records,
+            pages.preferences,
+            pages.plans,
+            pages.catalog,
+            pages.curriculum,
+            pages.audit,
+        ][i](self)
+        self.l.insertWidget(3, self.content, 1)
+
+    def run(self, work, done):
+        self.pending = (queue.Queue(), done)
+        out = self.pending[0]
+        self.centralWidget().setEnabled(False)
+
+        def task():
+            try:
+                out.put((True, work()))
+            except Exception as exc:  # noqa: BLE001 - surface errors at the GUI boundary
+                out.put((False, str(exc)))
+
+        threading.Thread(target=task, daemon=True).start()
+        self.timer.start(60)
+
+    def poll(self):
+        out, done = self.pending
+        if out.empty():
+            return
+        self.timer.stop()
+        self.pending = None
+        self.centralWidget().setEnabled(True)
+        ok, value = out.get()
+        if ok:
+            done(value)
+        else:
+            self.warn(value)
+            self.go(2 if self.page == 3 else self.page)
+
+    def closeEvent(self, event):
+        if (
+            self.failed
+            and QMessageBox.question(self, "尚未保存", "个人记录保存失败，仍然关闭？")
+            != QMessageBox.Yes
+        ):
+            event.ignore()
+            return
+        self.session.close()
+        super().closeEvent(event)
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLE)
+    app.setWindowIcon(QIcon(str(ROOT / "desktop/logo.svg")))
+    path = Path(os.getenv("LOCALAPPDATA", Path.home())) / "XJTUCoursePlanner"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(path / "app.lock"))
+        if not lock.tryLock(0):
+            QMessageBox.information(
+                None,
+                "通识选课规划",
+                "无法锁定个人记录，请检查应用是否已打开或目录是否可写。",
+            )
+            return
+        win = Window(Model(path))
+    except Exception as exc:  # noqa: BLE001 - surface errors at the GUI boundary
+        QMessageBox.critical(None, "启动失败", str(exc))
+        return
+    win.show()
+    app.exec()
+
+
+if __name__ == "__main__":
+    main()

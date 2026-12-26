@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 244 84">
+<circle cx="185" cy="28" r="17" fill="#ffda88"/>
+<path d="M0 73V56l24-3V43h18v14h20V34h17v10h80V33h18v25h26V46h29v13h12v25H0" fill="#235149"/>
+<g fill="#406f62" stroke="#83ad96" stroke-linejoin="round">
+<path d="M4 76v-8Q-1 54 10 53q8-23 16-3 9 4 4 15 12-16 21 1v10M200 76V63q5-13 12-7 2-18 10-14 7-3 10 10 13 0 10 24"/>
+<path fill="#25524a" d="M30 78V58h35V43h14V29h86v14h14v15h35v20h-62V56h-16v22h-4V53h-20v25h-4V56H92v22Z"/>
+<path d="M24 56h42v5H30ZM178 56h42l-6 5h-36ZM52 41l12-2 13-6v8h90v-8l13 6 12 2-13 5H65ZM63 23l13-1 13-9h66l13 9 13 1-15 6H78Z"/>
+<path fill="#b5d3a1" d="M87 12h70l-5 3H92ZM75 24h94l-4 3H79ZM63 42h118l-4 3H67Z"/>
+<path d="M72 48h5v28h-5zm95 0h5v28h-5zM82 48h4v27h-4zm76 0h4v27h-4zM88 31h6v7h-6zm62 0h6v7h-6zM20 78h204M0 82h244"/>
+<path d="M37 65h5v7h-5zm10 0h5v7h-5zm10 0h5v7h-5zm125 0h5v7h-5zm10 0h5v7h-5zm10 0h5v7h-5z"/>
+<path fill="none" d="M12 30h34m-24-4q4-7 8-1 4-13 12 0h13m148 2h32M53 15l5 2 3-4m-22-5 4 3 4-3"/>
+</g><text x="122" y="38" font-family="Microsoft YaHei" font-weight="bold" font-size="8" text-anchor="middle" fill="#cde8be">西安交通大学</text></svg>

@@ -42,5 +42,10 @@ next-env.d.ts
 /.sites-runtime/
 /.agents/
 /.codex/
-/outputs/
+/output/
 /work/
+
+# Native desktop
+/.venv/
+__pycache__/
+/.ruff_cache/

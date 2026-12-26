@@ -1,4 +1,5 @@
 """Loopback-only companion. Official authentication stays in an isolated browser."""
+from contextlib import nullcontext
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -13,6 +14,7 @@ JOBS = {}
 LOCK = threading.Lock()
 TASKS = queue.Queue()
 TTL = 20 * 60
+COURSE_PAGES = ('/grablessons.do', '/curriculavariable.do')
 CLOUD_SYNC_URL = 'https://xjtu-general-course-planner.martin090519.chatgpt.site/api/sync/latest'
 CLOUD_SYNC_KEY = ROOT / 'data' / 'cloud-sync.key'
 DETAIL_CACHE = ROOT / 'data' / 'sync-detail-cache.json'
@@ -83,15 +85,20 @@ def update(job, **fields):
         job.update(fields)
 
 
-def run_browser_tasks():
+def run_browser_tasks(local_job=None, shared_context=None):
     # All Playwright operations live on one thread. No browser profile/cookies are imported.
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
     except ImportError:
+        if local_job is not None:
+            update(local_job, state='error', message='缺少 Playwright，请安装桌面端依赖。')
+            return
         while True:
             job = TASKS.get()
             update(job, state='error', message='请运行“启动同步助手.cmd”安装本地同步组件，再重新启动助手。')
-    with sync_playwright() as pw:
+    if shared_context is not None and local_job is None:
+        raise ValueError('Shared Edge context is only for local updates')
+    with (sync_playwright() if shared_context is None else nullcontext()) as pw:
         browser = context = page = None
         active = [None]
 
@@ -101,16 +108,20 @@ def run_browser_tasks():
                 return
             # Only the official course page may deliver allowlisted course results.
             address = urlsplit(source['frame'].url)
-            if address.scheme != 'https' or address.hostname != 'xkfw.xjtu.edu.cn' or not address.path.endswith('/grablessons.do'):
+            if address.scheme != 'https' or address.netloc != 'xkfw.xjtu.edu.cn' or not address.path.endswith(COURSE_PAGES):
                 return
             if not isinstance(event, dict):
                 return
             kind = event.get('type')
             if kind == 'progress':
-                update(job, state='reading', message=str(event.get('message', ''))[:500])
+                state = 'details' if event.get('phase') == 'details' else 'reading'
+                update(job, state=state, message=str(event.get('message', ''))[:500])
             elif kind == 'result':
                 payload = event.get('payload')
                 if isinstance(payload, dict) and payload.get('complete') is True and len(json.dumps(payload)) < 12000000:
+                    if local_job is not None:
+                        update(job, state='done', message='课程读取完成，请核对本机更新。', payload=payload)
+                        return
                     save_detail_cache(payload)
                     shared = publish_cloud_snapshot(payload)
                     update(job, state='done', message='课程已读取完成并已共享到所有网页设备。' if shared else '课程已读取完成；公共快照发布暂未成功，当前电脑仍可使用本次结果。', payload=payload, cloudPublished=shared)
@@ -119,7 +130,7 @@ def run_browser_tasks():
 
         while True:
             try:
-                job = TASKS.get(timeout=15 * 60)
+                job = local_job if local_job is not None else TASKS.get(timeout=15 * 60)
             except queue.Empty:
                 if browser:
                     try:
@@ -130,56 +141,99 @@ def run_browser_tasks():
                 continue
             active[0] = job
             try:
-                if not browser or not browser.is_connected():
+                if shared_context is not None:
+                    context = shared_context
+                elif not browser or not browser.is_connected():
                     update(job, state='opening', message='正在打开交大官方登录窗口…')
                     browser = pw.chromium.launch(channel='msedge', headless=False)
                     context = browser.new_context(no_viewport=True)
                     context.expose_binding('__xjtuPlannerEmit', emit)
                 if page is None or page.is_closed():
                     page = context.new_page()
+                    if shared_context is not None:
+                        page.expose_binding('__xjtuPlannerEmit', emit)
                     page.goto('https://xkfw.xjtu.edu.cn/', wait_until='domcontentloaded', timeout=60000)
                 page.bring_to_front()
-                update(job, state='login', message='请在交大官方窗口完成登录；如出现批次或校区选择，请选本学期兴庆校区。验证完成后自动同步。')
+                update(job, state='login', message='请在交大官方窗口完成登录；如出现批次或校区选择，请选择要规划的学期和兴庆校区。验证完成后自动同步。')
+                def trim_detail_assets(route):
+                    try:
+                        req = route.request
+                        if req.resource_type in ('image', 'media', 'font') and 'coursedetail.do' in (req.frame.url or ''):
+                            route.abort()
+                            return
+                    except Exception:
+                        pass
+                    route.fallback()
+                route_installed = False
+                try:
+                    context.route('**/*', trim_detail_assets)
+                    route_installed = True
+                except Exception:
+                    pass
                 injected = False
                 tab_clicked = False
+                skip_sent = False
+                waiting_since = None
                 deadline = time.monotonic() + TTL
-                while time.monotonic() < deadline:
-                    if job['cancelled']:
-                        update(job, state='cancelled', message='已取消同步，现有课程未改变。')
-                        if not page.is_closed():
-                            page.close()
+                try:
+                    while time.monotonic() < deadline:
+                        if job['cancelled']:
+                            update(job, state='cancelled', message='已取消同步，现有课程未改变。')
+                            if not page.is_closed():
+                                page.close()
+                            page = None
+                            break
+                        if page.is_closed():
+                            raise RuntimeError('window_closed')
+                        address = urlsplit(page.url)
+                        official = address.scheme == 'https' and address.netloc == 'xkfw.xjtu.edu.cn' and address.path.endswith(COURSE_PAGES)
+                        if official and not injected:
+                            if waiting_since is None:
+                                waiting_since = time.monotonic()
+                                update(job, state='category', message='已进入选课系统。请确认顶部「基础通识类（核心/选修）」已选中，列表加载后自动读取，无需点击选课。')
+                            ready = page.evaluate("""() => {
+                                if(typeof buildQueryTCParam!=='function'||typeof queryPublicCourse!=='function'||!document.getElementById('publicBody')) return false;
+                                try {return JSON.parse(buildQueryTCParam('').querySetting).data.teachingClassType==='XGXK' && !!document.getElementById('publicSpan')?.innerText.trim();} catch {return false;}
+                            }""")
+                            if ready:
+                                update(job, state='reading', message='已识别基础通识列表，正在读取全部教学班…')
+                                helper = (ROOT / 'school-helper.js').read_text(encoding='utf-8')
+                                cache = json.dumps(local_job.get("details", {}) if local_job is not None else load_detail_cache(), ensure_ascii=False)
+                                page.evaluate('window.__xjtuPlannerDetailCache=' + cache + ';\n' + helper + '\n; xjtuSyncHelper("", true);')
+                                injected = True
+                            elif time.monotonic() - waiting_since > 45:
+                                update(job, state='error', message='未识别到可读取的通识列表。请确认选课批次已开放并进入「基础通识类（核心/选修）」。若列表可见仍未同步，当前页面的查询方式可能不同，原课程库已保留。')
+                            elif not tab_clicked:
+                                # Choose a visible course-list navigation tab, never a course/action button.
+                                tab = page.get_by_text(re.compile(r'^\s*基础通识类\s*[（(]\s*核心\s*[/／]\s*选修\s*[）)]\s*$'))
+                                if tab.count() == 1 and tab.is_visible():
+                                    tab_clicked = True
+                                    try:
+                                        tab.click(timeout=2000)
+                                    except PlaywrightTimeout:
+                                        update(job, state='category', message='请手动点击顶部「基础通识类（核心/选修）」，加载后将自动读取。')
+                        if injected and job.get('skip_details') and not skip_sent:
+                            skip_sent = True
+                            try:
+                                page.evaluate('window.__xjtuPlannerSkipDetails = true;')
+                            except Exception:
+                                pass
+                        if job['state'] in {'done', 'error'}:
+                            # Remove only our panel. Keep the official session in memory for the next sync.
+                            if injected:
+                                page.evaluate("document.getElementById('xjtu-planner-sync-panel')?.remove()")
+                            break
+                        page.wait_for_timeout(200)
+                    else:
+                        update(job, state='error', message='等待官方验证或读取课程超时，请重试。现有数据未改变。')
+                        page.close()
                         page = None
-                        break
-                    if page.is_closed():
-                        raise RuntimeError('window_closed')
-                    address = urlsplit(page.url)
-                    official = address.scheme == 'https' and address.hostname == 'xkfw.xjtu.edu.cn' and address.path.endswith('/grablessons.do')
-                    if official and not injected:
-                        ready = page.evaluate("""() => {
-                            if(typeof buildQueryTCParam!=='function'||typeof queryPublicCourse!=='function'||!document.getElementById('publicBody')) return false;
-                            try {return JSON.parse(buildQueryTCParam('').querySetting).data.teachingClassType==='XGXK' && !!document.getElementById('publicSpan')?.innerText.trim();} catch {return false;}
-                        }""")
-                        if ready:
-                            helper = (ROOT / 'school-helper.js').read_text(encoding='utf-8')
-                            cache = json.dumps(load_detail_cache(), ensure_ascii=False)
-                            page.evaluate('window.__xjtuPlannerDetailCache=' + cache + ';\n' + helper + '\n; xjtuSyncHelper("", true);')
-                            injected = True
-                        elif not tab_clicked:
-                            # Choose a visible course-list navigation tab, never a course/action button.
-                            tab = page.locator('a,li[role="tab"],button[role="tab"]').filter(has_text=re.compile(r'^\s*基础通识类[（(]核心[/／]选修[）)]\s*$'))
-                            if tab.count() == 1 and tab.is_visible():
-                                tab.click()
-                                tab_clicked = True
-                    if job['state'] in {'done', 'error'}:
-                        # Remove only our panel. Keep the official session in memory for the next sync.
-                        if injected:
-                            page.evaluate("document.getElementById('xjtu-planner-sync-panel')?.remove()")
-                        break
-                    page.wait_for_timeout(500)
-                else:
-                    update(job, state='error', message='等待官方验证或读取课程超时，请重试。现有数据未改变。')
-                    page.close()
-                    page = None
+                finally:
+                    if route_installed:
+                        try:
+                            context.unroute('**/*', trim_detail_assets)
+                        except Exception:
+                            pass
             except Exception:
                 update(job, state='error', message='官方窗口已关闭、网络连接失败或 Edge 无法启动。请保留官方窗口后重试；首次请运行“启动同步助手.cmd”。')
                 try:
@@ -190,6 +244,12 @@ def run_browser_tasks():
                 page = None
             finally:
                 active[0] = None
+            if local_job is not None:
+                if shared_context is not None and page and not page.is_closed():
+                    page.close()
+                if browser and browser.is_connected():
+                    browser.close()
+                return
 
 
 class Handler(BaseHTTPRequestHandler):
