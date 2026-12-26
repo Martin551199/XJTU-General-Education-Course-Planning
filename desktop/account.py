@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
     QHeaderView,
+    QLineEdit,
     QMessageBox,
     QVBoxLayout,
 )
@@ -15,7 +16,7 @@ from .model import TYPES, stamp
 from .personal import term_full_label, term_label
 from .schedule import DAYS
 from .sync import manage
-from .ui import ACCENT, MUTE, box, button, fill, label, muted, row, table
+from .ui import ACCENT, MUTE, box, button, dialog, fill, label, muted, row, table
 
 
 def weeks_text(values):
@@ -51,10 +52,11 @@ class Account(QDialog):
         layout.addWidget(row(label("交大账号与同步", 24, bold=True), None, self.time))
         layout.addWidget(box(kind="rule")[0])
         self.login = button("登录交大账号并同步", self.refresh, "primary")
+        self.creds = button("保存登录账号", self.manage_credentials)
         self.logout = button("退出登录", self.disconnect_school)
         self.clear = button("清除同步记录", self.reset, "remove")
         self.action = button("更新交大通识课列表", self.catalog, "add")
-        layout.addWidget(row(self.login, self.logout, None, self.action))
+        layout.addWidget(row(self.login, self.creds, self.logout, None, self.action))
         self.status = muted("")
         panel, l = box(pad=(12, 10, 12, 10), kind="guide")
         l.addWidget(self.status)
@@ -85,8 +87,8 @@ class Account(QDialog):
         for i, (title, hint) in enumerate(
             [
                 (
-                    "登录交大账号",
-                    "在交大统一身份认证页面完成验证，进入教务系统后选择学生身份。",
+                    "登录或保存交大账号",
+                    "可点击「保存登录账号」本机加密记住 NetID 与密码，或直接登录；系统自动保留独立浏览器登录态，后续同步免反复输入。",
                 ),
                 (
                     "核对个人信息",
@@ -117,14 +119,32 @@ class Account(QDialog):
     def render(self, message=""):
         data = self.win.s["school"]
         a = self.win.model.academic
+        auth = self.win.model.auth
+        hint = auth.hint()
+        has_session = auth.has_session()
+        has_auto = bool(hint or has_session)
         online = self.session.online
         self.login.setText(
             "更新个人信息"
+            if online or (data and has_auto)
+            else (
+                "登录并更新个人信息"
+                if data
+                else ("自动登录并同步" if has_auto else "登录交大账号并同步")
+            )
+        )
+        self.creds.setText("管理已存账号" if hint else "保存登录账号")
+        state_text = (
+            "已登录"
             if online
-            else ("登录并更新个人信息" if data else "登录交大账号并同步")
+            else (
+                f"已存账号 {hint}"
+                if hint
+                else ("已保留登录态" if has_session else "未登录")
+            )
         )
         self.time.setText(
-            ("已登录" if online else "未登录")
+            state_text
             + ("    /    上次同步  " + data["updated"] if data else "    /    尚未同步")
         )
         self.logout.setVisible(online)
@@ -134,9 +154,17 @@ class Account(QDialog):
             f"旧学期课表不会参与本学期排课，请点击「{self.login.text()}」刷新。"
             if a.term_mismatch
             else (
-                "已保留本机课表和学分。更新个人信息会替换教务记录，手动录入的内容会保留。"
-                if data
-                else "在学校官方 Edge 窗口验证后，自动读取课表与有效成绩。课程记录仅保存到本机，登录信息不写入个人档案。"
+                "已保留本机课表、学分与本地登录态。更新个人信息会替换教务记录，手动录入的内容会保留。"
+                if data and has_auto
+                else (
+                    "已保留本机课表和学分。更新个人信息会替换教务记录，手动录入的内容会保留。"
+                    if data
+                    else (
+                        "已保存本机登录态或加密账号，点击上方按钮将优先在后台自动登录并同步；若需验证码或二次验证会自动弹出学校窗口。"
+                        if has_auto
+                        else "在独立 Edge 窗口验证后自动读取课表与有效成绩，并保留登录态；也可点「保存登录账号」本机加密保存账密，后续自动登录。"
+                    )
+                )
             )
         )
         self.status.setText(message or default_status)
@@ -215,13 +243,85 @@ class Account(QDialog):
 
     def busy(self, value):
         self.running = value
-        for b in (self.login, self.logout, self.clear, self.action):
+        for b in (self.login, self.creds, self.logout, self.clear, self.action):
             b.setEnabled(not value)
         self.back.setText("取消同步" if value else "返回规划")
 
+    def manage_credentials(self):
+        auth = self.win.model.auth
+        d, l = dialog(self, "本机登录账号与会话", 480, 325)
+        hint = auth.hint()
+        has_session = auth.has_session()
+        l.addWidget(
+            label(
+                (f"已加密保存账号  {hint}" if hint else "尚未保存本地账号密码")
+                + "    /    "
+                + ("已保留本机登录态" if has_session else "尚未建立登录态"),
+                13,
+                MUTE,
+                wrap=True,
+            )
+        )
+        l.addWidget(label("NetID / 学号", 13, bold=True))
+        user_edit = QLineEdit()
+        user_edit.setPlaceholderText("输入交大 NetID、学号或手机号")
+        l.addWidget(user_edit)
+        l.addWidget(label("统一认证密码", 13, bold=True))
+        pwd_edit = QLineEdit()
+        pwd_edit.setEchoMode(QLineEdit.Password)
+        pwd_edit.setPlaceholderText("仅通过 Windows 本机 DPAPI 加密保存，不显示明文")
+        l.addWidget(pwd_edit)
+        l.addWidget(
+            muted(
+                "账号密码与独立浏览器登录态仅保存在当前 Windows 用户目录，不写入个人档案、不随仓库或导出的方案上传。"
+                "若学校要求验证码或二次验证，仍会弹出官方窗口由你手动完成。"
+            )
+        )
+
+        def save_creds():
+            try:
+                auth.save(user_edit.text(), pwd_edit.text())
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(d, "保存失败", str(exc))
+                return
+            d.accept()
+            self.render(
+                "已加密保存本机登录账号。后续同步个人信息和通识课列表将优先自动登录。"
+            )
+
+        def clear_creds():
+            if (
+                QMessageBox.question(
+                    d,
+                    "清除账号与登录态",
+                    "将删除本机加密保存的账号密码并清空独立浏览器登录态（离线课表与手动记录不受影响）。继续？",
+                )
+                == QMessageBox.Yes
+            ):
+                self.session.clear_auth()
+                d.accept()
+                self.render("已清除本机登录账号和浏览器登录态。")
+
+        clear_btn = button("清除账号与登录态", clear_creds, "remove")
+        clear_btn.setEnabled(bool(hint or has_session))
+        l.addWidget(
+            row(
+                clear_btn,
+                None,
+                button("取消", d.reject),
+                button("加密保存", save_creds, "primary"),
+            )
+        )
+        d.exec()
+
     def refresh(self):
         self.busy(True)
-        self.status.setText("正在连接交大教务系统，请在学校窗口完成验证…")
+        auth = self.win.model.auth
+        self.status.setText(
+            "正在使用本地登录态连接交大教务系统…"
+            if self.session.online or auth.has_session() or auth.has_credentials()
+            else "正在连接交大教务系统，请在学校窗口完成验证…"
+        )
         self.session.refresh(self.win.s["cohort"], self.win.model.term)
 
     def poll(self):
@@ -234,7 +334,7 @@ class Account(QDialog):
                 if self.running or self.session.online:
                     self.session.close()
                     self.busy(False)
-                    self.render("登录窗口已关闭，保留上次同步记录。")
+                    self.render("登录窗口已关闭，保留上次同步记录与本机登录态。")
             elif kind == "status":
                 self.status.setText(value)
             elif kind == "error":
@@ -242,7 +342,8 @@ class Account(QDialog):
                 self.busy(False)
                 self.render(value)
             elif kind == "done":
-                self.session.online = True
+                if self.session.thread is None or self.session.visible:
+                    self.session.online = True
                 self.busy(False)
                 old = self.win.s["school"]
                 if any(old.get(k) and not value[k] for k in ("current", "history")):
@@ -290,14 +391,16 @@ class Account(QDialog):
 
     def disconnect_school(self):
         self.session.close()
-        self.render("已退出独立登录窗口。同步记录仍保存在本机。")
+        self.render(
+            "已关闭独立登录窗口。本机登录态与同步记录已保留，如需换号请在「管理已存账号」中清除。"
+        )
 
     def reset(self):
         if (
             QMessageBox.question(
                 self,
                 "清除教务记录",
-                "退出登录并清除本机同步的个人课表、历史和学分？手动记录与课程库将保留。",
+                "清除本机同步的个人课表、历史和学分？手动记录、课程库与已保存登录账号将保留。",
             )
             == QMessageBox.Yes
         ):

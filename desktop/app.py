@@ -8,7 +8,15 @@ from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QSize, Qt, QTimer
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QProgressBar
+from PySide6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+)
 
 from desktop import pages
 from desktop.account import Account
@@ -49,18 +57,56 @@ HINTS = [
     "各套方案独立使用。挑选一套导出，再去学校系统核对并手动提交。",
 ]
 TIPS = [
-    "可在右上角登录同步课表，也可以手动拖选忙时。",
+    "可在左下角登录并同步课表，也可以手动拖选忙时。",
     "确认入学年份。往年课程可手动录入，本学期已选的课请按教学班添加。",
     "如果已选上 1 门，还想再选 1 门，请把本学期目标设为 2 门。",
     "切换推荐方向查看不同组合，点击课程看评价。第二志愿可能落选，请先确认能接受第一志愿。",
 ]
 
 
+class AccountCard(QPushButton):
+    def __init__(self, on_click):
+        super().__init__()
+        self.setObjectName("account")
+        self.setAutoDefault(False)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(54)
+        self.clicked.connect(lambda: on_click())
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(9)
+        self.avatar = label("")
+        self.avatar.setFixedSize(20, 20)
+        self.avatar.setAttribute(Qt.WA_TransparentForMouseEvents)
+        outer.addWidget(self.avatar)
+        text = QVBoxLayout()
+        text.setContentsMargins(0, 0, 0, 0)
+        text.setSpacing(2)
+        self.title = label("", 13, INK, True)
+        self.meta = label("", 11, MUTE)
+        for widget in (self.title, self.meta):
+            widget.setAttribute(Qt.WA_TransparentForMouseEvents)
+            text.addWidget(widget)
+        outer.addLayout(text, 1)
+
+    def update_info(self, title, meta, *, active=False, tooltip=""):
+        self.title.setText(title)
+        self.meta.setText(meta)
+        self.avatar.setPixmap(icon("user", ACCENT if active else INK).pixmap(20, 20))
+        self.setAccessibleName(f"{title}，{meta}")
+        self.setToolTip(tooltip)
+        flag = "true" if active else "false"
+        if self.property("active") != flag:
+            self.setProperty("active", flag)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+
 class Window(QMainWindow):
     def __init__(self, model):
         super().__init__()
         self.model = model
-        self.session = Session()
+        self.session = Session(model.auth)
         self.s = model.state
         self.page = -1
         self.result = None
@@ -108,22 +154,30 @@ class Window(QMainWindow):
         l.addWidget(self.credit)
         l.addSpacing(3)
         l.addWidget(self.meter)
-        l.addSpacing(15)
-        self.manual = None
-        self.help_button = button("   使用指南", self.open_guide, "nav", "guide")
-        self.help_button.setShortcut("F1")
-        self.help_button.setToolTip("打开图文指南  F1")
-        l.addWidget(self.help_button)
+        l.addSpacing(14)
+        self.account = AccountCard(self.open_account)
+        l.addWidget(self.account)
         body, self.l = box(gap=14, pad=(30, 23, 30, 22))
         layout.addWidget(body, 1)
         self.index_label = label("", 34, ACCENT, True)
         self.heading = label("", 30, bold=True)
         self.sub = label("", 14, MUTE, wrap=True)
         self.scope = label("", 14, INK, True)
+        self.manual = None
+        self.help_button = button("使用指南", self.open_guide, "help", "guide")
+        self.help_button.setIconSize(QSize(14, 14))
+        self.help_button.setShortcut("F1")
+        self.help_button.setToolTip("打开图文指南  F1")
         self.refresh_scope()
-        self.account = button("交大账号与同步", lambda: Account(self).exec(), "add")
         self.l.addWidget(
-            row(self.index_label, self.heading, None, self.scope, self.account, gap=16)
+            row(
+                self.index_label,
+                self.heading,
+                None,
+                self.scope,
+                self.help_button,
+                gap=14,
+            )
         )
         self.l.addWidget(self.sub)
         self.guide, g = box(False, 10, (14, 5, 8, 5), "guide")
@@ -149,10 +203,56 @@ class Window(QMainWindow):
         if self.model.warnings:
             QTimer.singleShot(0, lambda: self.warn("\n".join(self.model.warnings)))
 
+    def open_account(self):
+        Account(self).exec()
+        self.refresh_account()
+
+    def refresh_account(self):
+        auth = self.model.auth
+        hint = auth.hint()
+        has_session = auth.has_session()
+        online = self.session.online
+        data = self.s["school"]
+        a = self.model.academic
+        short_time = data["updated"][5:] if data else ""
+        title = hint or (
+            "交大账号" if (online or has_session or data) else "登录交大账号"
+        )
+        if data and a.term_mismatch:
+            meta = "旧学期课表 · 待刷新"
+        elif data:
+            meta = f"已同步 · {short_time}"
+        elif online:
+            meta = "已登录 · 点击同步"
+        elif hint:
+            meta = "已存账号 · 点击同步"
+        elif has_session:
+            meta = "已保登录态 · 点击同步"
+        else:
+            meta = "未登录 · 点击同步"
+        tip = ["交大账号与同步（点击打开详情）"]
+        if hint:
+            tip.append(f"账号：{hint}（本机加密保存）")
+        elif online or has_session:
+            tip.append("登录态：已保留本机独立会话")
+        else:
+            tip.append("状态：尚未登录")
+        if data:
+            tip.append(
+                f"上次同步：{data['updated']}  ·  {len(a.current)} 门课  ·  已修 {a.credits:g} 学分"
+            )
+        self.account.update_info(
+            title,
+            meta,
+            active=bool(online or hint or has_session or data),
+            tooltip="\n".join(tip),
+        )
+
     def refresh_scope(self):
         scope = self.model.data["meta"]["scope"]
         self.scope.setText(scope_badge(scope))
         self.scope.setToolTip(scope)
+        self.refresh_account()
 
     def warn(self, msg):
         QMessageBox.warning(self, "通识选课规划", str(msg))
@@ -164,6 +264,7 @@ class Window(QMainWindow):
         self.credit.setText(f"{got}" + (f"  /  {total}" if total else ""))
         self.meter.setVisible(bool(total))
         self.meter.setValue(min(100, round(100 * got / (total or 1))))
+        self.refresh_account()
 
     def save(self, changed=True):
         if changed:

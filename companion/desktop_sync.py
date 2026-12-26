@@ -85,7 +85,64 @@ def update(job, **fields):
         job.update(fields)
 
 
-def run_browser_tasks(local_job=None, shared_context=None):
+def _advance_xkfw_entry(page, *, batch_confirmed=False, course_btn_clicked=False):
+    """Auto-select a theory batch and click #courseBtn on xkfw.xjtu.edu.cn/index.do."""
+    try:
+        return page.evaluate(
+            """([batchConfirmed, courseClicked]) => {
+              const vis = el => !!(el && (el.offsetWidth || el.offsetHeight));
+              const radios = [...document.querySelectorAll('input.cv-electiveBatch-select')].filter(vis);
+              if (radios.length) {
+                if (batchConfirmed) return 'waiting_modal';
+                const parsed = radios.map(r => {
+                  try { return {el: r, data: JSON.parse(r.getAttribute('data-value') || '{}')}; }
+                  catch { return {el: r, data: {}}; }
+                });
+                const theory = parsed.filter(x => String(x.data.batchType || '') !== '02');
+                const target = theory[0] || parsed[0];
+                if (!target.el.checked) {
+                  target.el.click();
+                  return 'selected_radio';
+                }
+                const notice = document.querySelector('.electiveBatchXznr.cv-show');
+                if (notice && vis(notice)) {
+                  const agreed = document.querySelector('.electiveBatchXznr #tyxz-input');
+                  if (!agreed || !agreed.checked) return 'needs_notice';
+                }
+                const okBtn =
+                  [...document.querySelectorAll('.bh-btn-primary')].find(el => vis(el) && (el.innerText || '').trim() === '确定') ||
+                  [...document.querySelectorAll('button, a, .bh-btn')].find(el => vis(el) && (el.innerText || '').trim() === '确定');
+                if (okBtn) {
+                  okBtn.click();
+                  return 'confirmed_batch';
+                }
+                return 'waiting_modal';
+              }
+              if (courseClicked) return 'idle';
+              const btn = document.getElementById('courseBtn');
+              if (btn && vis(btn) && !btn.disabled && !btn.getAttribute('disabled')) {
+                const text = (btn.innerText || '').trim();
+                if (text === '开始选课' || text === '查看选课') {
+                  btn.click();
+                  return 'clicked_course_btn';
+                }
+              }
+              return 'idle';
+            }""",
+            [batch_confirmed, course_btn_clicked],
+        )
+    except Exception:
+        return 'idle'
+
+
+def run_browser_tasks(
+    local_job=None,
+    shared_context=None,
+    *,
+    auth_fn=None,
+    headless=False,
+    already_attempted=False,
+):
     # All Playwright operations live on one thread. No browser profile/cookies are imported.
     try:
         from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
@@ -153,8 +210,17 @@ def run_browser_tasks(local_job=None, shared_context=None):
                     if shared_context is not None:
                         page.expose_binding('__xjtuPlannerEmit', emit)
                     page.goto('https://xkfw.xjtu.edu.cn/', wait_until='domcontentloaded', timeout=60000)
-                page.bring_to_front()
-                update(job, state='login', message='请在交大官方窗口完成登录；如出现批次或校区选择，请选择要规划的学期和兴庆校区。验证完成后自动同步。')
+                if not headless:
+                    page.bring_to_front()
+                update(
+                    job,
+                    state='login',
+                    message=(
+                        '正在后台自动登录并打开选课系统…'
+                        if headless
+                        else '请在交大官方窗口完成登录；如出现批次或校区选择，请选择要规划的学期和兴庆校区。验证完成后自动同步。'
+                    ),
+                )
                 def trim_detail_assets(route):
                     try:
                         req = route.request
@@ -173,7 +239,14 @@ def run_browser_tasks(local_job=None, shared_context=None):
                 injected = False
                 tab_clicked = False
                 skip_sent = False
+                auth_attempted = already_attempted
+                submitted_at = None
+                xkfw_splash_since = None
+                batch_confirmed = False
+                course_btn_clicked = False
+                human_notified = False
                 waiting_since = None
+                headless_deadline = time.monotonic() + 18
                 deadline = time.monotonic() + TTL
                 try:
                     while time.monotonic() < deadline:
@@ -187,6 +260,74 @@ def run_browser_tasks(local_job=None, shared_context=None):
                             raise RuntimeError('window_closed')
                         address = urlsplit(page.url)
                         official = address.scheme == 'https' and address.netloc == 'xkfw.xjtu.edu.cn' and address.path.endswith(COURSE_PAGES)
+                        if not official and auth_fn is not None and not injected:
+                            waiting = bool(submitted_at and time.monotonic() - submitted_at < 10.0)
+                            status_code, msg = auth_fn(page, auth_attempted, waiting)
+                            if status_code == 'submitted':
+                                auth_attempted = True
+                                submitted_at = time.monotonic()
+                                headless_deadline = max(headless_deadline, submitted_at + 14)
+                                update(job, state='login', message=msg, auth_attempted=True)
+                            elif status_code == 'needs_human':
+                                if headless:
+                                    update(
+                                        job,
+                                        state='needs_interactive',
+                                        message=msg,
+                                        auth_attempted=auth_attempted,
+                                        auth_failed=auth_attempted,
+                                    )
+                                    break
+                                if not human_notified and msg:
+                                    human_notified = True
+                                    update(job, state='login', message=msg, auth_attempted=auth_attempted)
+                        if not official and not injected and address.scheme == 'https' and address.netloc == 'xkfw.xjtu.edu.cn':
+                            if xkfw_splash_since is None:
+                                xkfw_splash_since = time.monotonic()
+                            entry = _advance_xkfw_entry(
+                                page,
+                                batch_confirmed=batch_confirmed,
+                                course_btn_clicked=course_btn_clicked,
+                            )
+                            if entry == 'confirmed_batch':
+                                batch_confirmed = True
+                                xkfw_splash_since = time.monotonic()
+                                update(job, state='login', message='已自动选择选课轮次，正在进入选课页面…')
+                            elif entry == 'clicked_course_btn':
+                                course_btn_clicked = True
+                                xkfw_splash_since = time.monotonic()
+                                update(job, state='login', message='已自动点击进入选课页面，正在加载通识课列表…')
+                            elif entry == 'needs_notice':
+                                if headless:
+                                    update(
+                                        job,
+                                        state='needs_interactive',
+                                        message='选课系统有待确认的选课须知，正在打开交大官方窗口…',
+                                        auth_attempted=auth_attempted,
+                                        auth_failed=False,
+                                    )
+                                    break
+                                if not human_notified:
+                                    human_notified = True
+                                    update(job, state='login', message='请在学校窗口阅读并勾选选课须知，点「确定」后将自动继续。')
+                            elif headless and time.monotonic() - xkfw_splash_since > 8:
+                                update(
+                                    job,
+                                    state='needs_interactive',
+                                    message='选课系统需要手动确认批次或校区，正在打开交大官方窗口…',
+                                    auth_attempted=auth_attempted,
+                                    auth_failed=False,
+                                )
+                                break
+                        if headless and not injected and time.monotonic() > headless_deadline:
+                            update(
+                                job,
+                                state='needs_interactive',
+                                message='后台自动登录或进入选课超时，正在打开交大官方窗口…',
+                                auth_attempted=auth_attempted,
+                                auth_failed=False,
+                            )
+                            break
                         if official and not injected:
                             if waiting_since is None:
                                 waiting_since = time.monotonic()

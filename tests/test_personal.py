@@ -9,12 +9,13 @@ from urllib.parse import parse_qs
 
 from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import sync_playwright
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox, QPushButton
 
 from desktop.account import Account
 from desktop.app import Window
-from desktop.jwxt import read_personal
+from desktop.auth import CredentialStore, mask_username, try_auto_login
+from desktop.jwxt import NeedsInteractiveLogin, read_personal
 from desktop.model import Model, generate, merge
 from desktop.personal import TERM, earlier_terms, slots, snapshot
 
@@ -233,6 +234,103 @@ class PersonalTests(unittest.TestCase):
         self.assertEqual(len(reloaded.academic.current), 1)
         d.accept()
         self.assertIn("1-1-1", win.grid.school)
+
+    def test_dpapi_credential_store_and_dialog(self):
+        self.assertEqual(mask_username("2212345678"), "221***78")
+        self.assertEqual(mask_username("ab"), "a***")
+        store = CredentialStore(self.tmp.name)
+        store.save("2212345678", "TestPass#2026")
+        raw = store.path.read_text(encoding="utf8")
+        self.assertNotIn("2212345678", raw)
+        self.assertNotIn("TestPass#2026", raw)
+        self.assertEqual(store.hint(), "221***78")
+        self.assertEqual(store.load(), ("2212345678", "TestPass#2026"))
+        tampered = json.loads(raw)
+        tampered["blob"] = "AAAA"
+        store.path.write_text(json.dumps(tampered), encoding="utf8")
+        self.assertIsNone(store.load())
+        store.save_cookies(
+            [
+                {
+                    "name": "TGC",
+                    "value": "secret-cas-ticket",
+                    "domain": "login.xjtu.edu.cn",
+                    "path": "/cas",
+                    "httpOnly": True,
+                    "secure": True,
+                    "expires": -1,
+                },
+                {
+                    "name": "evil",
+                    "value": "skip-me",
+                    "domain": "evil.example",
+                    "path": "/",
+                },
+            ]
+        )
+        self.assertTrue(store.has_session())
+        raw_session = store.session_path.read_text(encoding="utf8")
+        self.assertNotIn("secret-cas-ticket", raw_session)
+        loaded_cookies = store.load_cookies()
+        self.assertEqual(len(loaded_cookies), 1)
+        self.assertEqual(loaded_cookies[0]["name"], "TGC")
+        self.assertEqual(loaded_cookies[0]["value"], "secret-cas-ticket")
+        store.clear_all()
+        self.assertFalse(store.has_credentials())
+        self.assertFalse(store.has_session())
+
+        app = QApplication.instance() or QApplication([])
+        win = Window(self.m)
+        win.setAttribute(Qt.WA_DontShowOnScreen)
+        win.show()
+        self.addCleanup(win.close)
+        d = Account(win)
+        d.setAttribute(Qt.WA_DontShowOnScreen)
+        d.show()
+        app.processEvents()
+
+        def fill_and_save():
+            dlg = app.activeModalWidget()
+            edits = dlg.findChildren(QLineEdit)
+            edits[0].setText("2212345678")
+            edits[1].setText("Secret#123")
+            next(
+                b
+                for b in dlg.findChildren(QPushButton)
+                if b.text().strip() == "加密保存"
+            ).click()
+
+        QTimer.singleShot(30, fill_and_save)
+        d.creds.click()
+        app.processEvents()
+        self.assertEqual(self.m.auth.load(), ("2212345678", "Secret#123"))
+        self.assertEqual(d.creds.text(), "管理已存账号")
+        self.assertIn("221***78", d.time.text())
+        win.refresh_account()
+        self.assertEqual(win.account.title.text(), "221***78")
+        self.assertIn("已存账号", win.account.meta.text())
+        self.m.save()
+        self.assertNotIn("Secret#123", self.m.profile.read_text(encoding="utf8"))
+        self.m.auth.profile_dir.mkdir(parents=True, exist_ok=True)
+        (self.m.auth.profile_dir / "Cookies").write_text("x", encoding="utf8")
+
+        def click_clear():
+            dlg = app.activeModalWidget()
+            next(
+                b
+                for b in dlg.findChildren(QPushButton)
+                if b.text().strip() == "清除账号与登录态"
+            ).click()
+
+        with patch(
+            "desktop.account.QMessageBox.question", return_value=QMessageBox.Yes
+        ):
+            QTimer.singleShot(30, click_clear)
+            d.creds.click()
+            app.processEvents()
+        self.assertFalse(self.m.auth.has_credentials())
+        self.assertFalse(self.m.auth.has_session())
+        d.accept()
 
 
 class BrowserTests(unittest.TestCase):
@@ -520,6 +618,278 @@ class BrowserTests(unittest.TestCase):
                         self.assertEqual(sum("CORE900002" in u for u in requested), 1)
                     else:
                         self.assertEqual(by_code["CORE900001"]["department"], "")
+                    context.close()
+            finally:
+                browser.close()
+
+    def test_cas_auto_login_guards_and_headless_personal_sync(self):
+        cas_html = """<meta charset="utf-8"><title>登录 - 西安交通大学统一身份认证网关</title>
+        <ul class="el-menu">
+          <li class="el-menu-item" onclick="show('sms')">手机动态码登录</li>
+          <li class="el-menu-item" onclick="show('pwd')">账号密码登录</li>
+        </ul>
+        <form id="pwd-form" class="el-form login-form" style="display:none" onsubmit="event.preventDefault();window.submitted=(window.submitted||0)+1;window.lastForm={u:this.querySelector('input[type=text]').value,p:this.querySelector('input[type=password]').value};if(location.search.includes('redirect=1')){location.href='https://jwxt.xjtu.edu.cn/jwapp/sys/homeapp/index.do';}">
+          <input type="text" class="el-input__inner" placeholder="请输入职工号/学号/手机号">
+          <input type="password" class="el-input__inner" placeholder="请输入登录密码">
+          <button type="submit" class="el-button login-btn">登录</button>
+        </form>
+        <form id="sms-form" class="el-form login-form">
+          <input type="text" class="el-input__inner" placeholder="请输入手机号">
+          <button type="submit" class="el-button login-btn">登录</button>
+        </form>
+        <script>
+        function show(which){
+          document.getElementById('pwd-form').style.display=which==='pwd'?'block':'none';
+          document.getElementById('sms-form').style.display=which==='sms'?'block':'none';
+        }
+        </script>"""
+        mfa_html = "<meta charset='utf-8'><title>Safety Verify</title><form id='fm1'><input name='secState' value='1'></form>"
+        captcha_html = "<meta charset='utf-8'><input type='text' placeholder='请输入验证码'><input type='password'>"
+
+        with sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch(channel="msedge", headless=True)
+            except BrowserError:
+                self.skipTest("需要本机 Edge")
+            try:
+                context = browser.new_context(service_workers="block")
+                page = context.new_page()
+                authed = {"ok": False}
+
+                def intercept(route):
+                    url = route.request.url
+                    if url.startswith("https://evil.example/"):
+                        route.fulfill(content_type="text/html", body=cas_html)
+                    elif url.startswith("https://login.xjtu.edu.cn/cas/login"):
+                        if "mfa=1" in url:
+                            route.fulfill(content_type="text/html", body=mfa_html)
+                        elif "captcha=1" in url:
+                            route.fulfill(content_type="text/html", body=captcha_html)
+                        else:
+                            route.fulfill(content_type="text/html", body=cas_html)
+                    elif url == "https://jwxt.xjtu.edu.cn/jwapp/sys/homeapp/index.do":
+                        if not authed["ok"]:
+                            authed["ok"] = True
+                            route.fulfill(
+                                content_type="text/html",
+                                body="<script>location.replace('https://login.xjtu.edu.cn/cas/login?redirect=1')</script>",
+                            )
+                        else:
+                            route.fulfill(
+                                content_type="text/html", body="<title>模拟教务</title>"
+                            )
+                    elif url.endswith("/currentUser.do"):
+                        route.fulfill(
+                            json={
+                                "code": "0",
+                                "datas": {
+                                    "userGroups": [
+                                        {"roleName": "学生", "currentRole": True}
+                                    ]
+                                },
+                            }
+                        )
+                    elif url.endswith("/xskcb.do"):
+                        route.fulfill(
+                            json={"code": "0", "datas": {"xskcb": {"rows": [MATH]}}}
+                        )
+                    elif url.endswith("/xscjcx.do"):
+                        route.fulfill(
+                            json={
+                                "code": "0",
+                                "datas": {"xscjcx": {"rows": [], "totalSize": 0}},
+                            }
+                        )
+                    else:
+                        route.abort()
+
+                context.route("**/*", intercept)
+                # 1. Non-XJTU host is never filled
+                page.goto("https://evil.example/cas/login")
+                self.assertEqual(
+                    try_auto_login(page, ("2212345678", "secret")), ("not_auth", "")
+                )
+                # 2. Captcha and MFA require human action without submitting
+                page.goto("https://login.xjtu.edu.cn/cas/login?captcha=1")
+                self.assertEqual(
+                    try_auto_login(page, ("2212345678", "secret"))[0], "needs_human"
+                )
+                page.goto("https://login.xjtu.edu.cn/cas/login?mfa=1")
+                self.assertEqual(
+                    try_auto_login(page, ("2212345678", "secret"))[0], "needs_human"
+                )
+                # 3. Real XJTU tab switch + single submit guard
+                page.goto("https://login.xjtu.edu.cn/cas/login")
+                status, _ = try_auto_login(page, ("2212345678", "secret"))
+                self.assertEqual(status, "submitted")
+                self.assertEqual(
+                    page.evaluate("() => window.lastForm"),
+                    {"u": "2212345678", "p": "secret"},
+                )
+                self.assertEqual(page.evaluate("() => window.submitted"), 1)
+                status_wait, _ = try_auto_login(
+                    page,
+                    ("2212345678", "secret"),
+                    already_attempted=True,
+                    wait_for_redirect=True,
+                )
+                self.assertEqual(status_wait, "loading")
+                status2, _ = try_auto_login(
+                    page, ("2212345678", "secret"), already_attempted=True
+                )
+                self.assertEqual(status2, "needs_human")
+                self.assertEqual(page.evaluate("() => window.submitted"), 1)
+                # 4. Headless personal sync auto-logs in and reads schedule
+                data = read_personal(
+                    page,
+                    2026,
+                    lambda _: None,
+                    threading.Event(),
+                    TERM,
+                    credentials=("2212345678", "secret"),
+                    headless=True,
+                )
+                self.assertEqual(len(data["current"]), 1)
+                # 5. Headless raises NeedsInteractiveLogin when MFA appears
+                page.goto("https://login.xjtu.edu.cn/cas/login?mfa=1")
+                authed["ok"] = False
+                context.unroute("**/*", intercept)
+
+                def mfa_route(route):
+                    if route.request.url.startswith("https://jwxt.xjtu.edu.cn/"):
+                        route.fulfill(
+                            content_type="text/html",
+                            body="<script>location.replace('https://login.xjtu.edu.cn/cas/login?mfa=1')</script>",
+                        )
+                    elif route.request.url.startswith("https://login.xjtu.edu.cn/"):
+                        route.fulfill(content_type="text/html", body=mfa_html)
+                    else:
+                        route.abort()
+
+                context.route("**/*", mfa_route)
+                with self.assertRaises(NeedsInteractiveLogin):
+                    read_personal(
+                        page,
+                        2026,
+                        lambda _: None,
+                        threading.Event(),
+                        TERM,
+                        credentials=("2212345678", "secret"),
+                        headless=True,
+                    )
+                context.close()
+            finally:
+                browser.close()
+
+    def test_headless_xkfw_auto_login_round_modal_and_course_btn(self):
+        from companion import desktop_sync
+
+        cas_html = """<meta charset="utf-8"><title>登录 - 西安交通大学统一身份认证网关</title>
+        <ul class="el-menu">
+          <li class="el-menu-item" onclick="show('pwd')">账号密码登录</li>
+        </ul>
+        <form id="pwd-form" class="el-form login-form" style="display:none" onsubmit="event.preventDefault();setTimeout(()=>{location.href='https://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/*default/index.do';},2800);">
+          <input type="text" class="el-input__inner" placeholder="请输入职工号/学号/手机号">
+          <input type="password" class="el-input__inner" placeholder="请输入登录密码">
+          <button type="submit" class="el-button login-btn">登录</button>
+        </form>
+        <script>function show(){document.getElementById('pwd-form').style.display='block';}</script>"""
+        index_html = """<meta charset="utf-8">
+        <div id="modal">
+          <input class="cv-electiveBatch-select" name="electiveBatchSelect" type="radio"
+                 data-value='{"code":"EXP1","batchType":"02","name":"实验选课"}' checked>
+          <input class="cv-electiveBatch-select" name="electiveBatchSelect" type="radio"
+                 data-value='{"code":"TH1","batchType":"01","name":"2026-2027第二学期"}'
+                 onclick="window.picked='TH1'">
+          <div class="electiveBatchXznr NOTICE_CLASS"><input id="tyxz-input" type="checkbox"></div>
+          <button class="bh-btn bh-btn-primary" onclick="if(window.picked==='TH1'){document.getElementById('modal').style.display='none';var b=document.getElementById('courseBtn');b.removeAttribute('disabled');b.textContent='查看选课';}">确定</button>
+        </div>
+        <button id="courseBtn" disabled onclick="location.href='https://xkfw.xjtu.edu.cn/xsxkapp/sys/xsxkapp/*default/curriculavariable.do?token=t'">加载中</button>"""
+        catalog_html = """<meta charset="utf-8"><div id="publicBody"></div>
+        <div id="publicSpan">2026-2027学年 第二学期 1-16周兴庆校区</div>
+        <nav><span onclick="window.cat='XGXK'">基础通识类（核心/选修）</span></nav>
+        <script>
+        window.cat='MAJOR';
+        function buildQueryTCParam(){return {querySetting:JSON.stringify({data:{teachingClassType:window.cat}})}}
+        function queryPublicCourse(){return {done(cb){cb({code:'1',totalCount:1,dataList:[{
+          courseNumber:'CORE100101',courseIndex:'01',classCapacity:50,numberOfFirstVolunteer:0,
+          courseName:'制造与社会发展',teacherName:'李兵',credit:2,courseSection:'科学探索与技术创新',
+          publicCourseTypeName:'基础通识类核心课',teachingPlace:'1-8周 星期一 9-10节 主楼C-206'
+        }]});return this;},fail(){}}}
+        </script>"""
+
+        with sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch(channel="msedge", headless=True)
+            except BrowserError:
+                self.skipTest("需要本机 Edge")
+            try:
+                for notice_shown in (False, True):
+                    context = browser.new_context(service_workers="block")
+                    page = context.new_page()
+
+                    def make_route(show_notice):
+                        def route_fn(route):
+                            url = route.request.url
+                            if url == "https://xkfw.xjtu.edu.cn/":
+                                route.fulfill(
+                                    content_type="text/html",
+                                    body="<script>location.replace('https://login.xjtu.edu.cn/cas/login?service=xkfw')</script>",
+                                )
+                            elif url.startswith("https://login.xjtu.edu.cn/cas/login"):
+                                route.fulfill(content_type="text/html", body=cas_html)
+                            elif "/index.do" in url:
+                                route.fulfill(
+                                    content_type="text/html",
+                                    body=index_html.replace(
+                                        "NOTICE_CLASS",
+                                        "cv-show" if show_notice else "cv-hide",
+                                    ),
+                                )
+                            elif "/curriculavariable.do" in url:
+                                route.fulfill(
+                                    content_type="text/html", body=catalog_html
+                                )
+                            else:
+                                route.abort()
+
+                        return route_fn
+
+                    context.route("**/*", make_route(notice_shown))
+                    job = {
+                        "state": "opening",
+                        "message": "",
+                        "cancelled": False,
+                        "details": {
+                            "CORE100101": {
+                                "department": "机械工程学院",
+                                "exam": "开卷",
+                                "detailText": "cached",
+                            }
+                        },
+                    }
+                    with (
+                        patch.object(desktop_sync, "TTL", 20),
+                        patch.object(desktop_sync, "publish_cloud_snapshot"),
+                    ):
+                        desktop_sync.run_browser_tasks(
+                            job,
+                            shared_context=context,
+                            auth_fn=lambda p, tried, waiting=False: try_auto_login(
+                                p,
+                                ("2212345678", "secret"),
+                                already_attempted=tried,
+                                wait_for_redirect=waiting,
+                            ),
+                            headless=True,
+                        )
+                    if notice_shown:
+                        self.assertEqual(job["state"], "needs_interactive")
+                        self.assertFalse(job.get("auth_failed"))
+                    else:
+                        self.assertEqual(job["state"], "done", job["message"])
+                        self.assertEqual(job["payload"]["total"], 1)
+                    self.assertEqual([page], context.pages)
                     context.close()
             finally:
                 browser.close()

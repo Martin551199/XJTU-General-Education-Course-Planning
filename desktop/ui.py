@@ -47,10 +47,17 @@ QPushButton#remove:hover {background:#fbe4e2; border-color:#e7c3c0;}
 QPushButton#nav {text-align:left; color:#1a1a1a; background:#efefef; border:1px solid #efefef; font-size:15px; padding:11px 13px; font-weight:400;}
 QPushButton#nav:hover {background:#e2e2e2; border-color:#e2e2e2; border-left-color:#d52318;}
 QPushButton#nav:checked {background:#151515; border-color:#151515; color:white; font-weight:700;}
+QPushButton#account {text-align:left; background:#efefef; border:1px solid #d7d7d7; border-left:3px solid #151515; padding:0px;}
+QPushButton#account[active="true"] {border-left:3px solid #d52318;}
+QPushButton#account:hover {background:#e4e4e4; border-color:#c6c6c6; border-left-color:#d52318;}
+QPushButton#account:pressed {background:#d8d8d8;}
+QPushButton#help {background:#f3f3f3; color:#444; border:1px solid #d7d7d7; font-size:12px; font-weight:400; padding:5px 10px;}
+QPushButton#help:hover {background:#e6e6e6; color:#121212; border-color:#bdbdbd;}
+QPushButton#help:pressed {background:#d8d8d8;}
 QPushButton#tab {padding:8px 12px; background:#efefef; border:1px solid #efefef; font-weight:400;}
 QPushButton#tab:hover {background:#ddd; border-color:#ddd;}
 QPushButton#tab:checked {background:#151515; border-color:#151515; color:white; font-weight:700;}
-QPushButton:focus,QPushButton#nav:focus,QPushButton#tab:focus,QPushButton#link:focus,QPushButton#add:focus,QPushButton#dismiss:focus,QPushButton#remove:focus {border-color:#d52318;}
+QPushButton:focus,QPushButton#nav:focus,QPushButton#account:focus,QPushButton#help:focus,QPushButton#tab:focus,QPushButton#link:focus,QPushButton#add:focus,QPushButton#dismiss:focus,QPushButton#remove:focus {border-color:#d52318;}
 QPushButton#primary:focus {border-color:#171717;}
 QPushButton:disabled,QPushButton#tab:disabled,QPushButton#link:disabled,QPushButton#primary:disabled {background:#f2f2f2; color:#838383; border-color:#f2f2f2;}
 QLineEdit,QComboBox,QAbstractSpinBox,QTextEdit {background:#fff; border:1px solid #bbb; padding:8px 10px; selection-background-color:#171717; selection-color:white;}
@@ -96,6 +103,7 @@ PATHS = {
     "edit": "M13 6L18 11M4 16L16 4Q17 3 18 4L20 6Q21 7 20 8L8 20L3 21ZM13 21H21",
     "settings": "M3 7H7M11 7H21M3 17H13M17 17H21M11 7A2 2 0 1 1 7 7A2 2 0 1 1 11 7M17 17A2 2 0 1 1 13 17A2 2 0 1 1 17 17",
     "calendar": "M5 5H19Q21 5 21 7V19Q21 21 19 21H5Q3 21 3 19V7Q3 5 5 5M7 3V7M17 3V7M3 10H21M8 15L11 18L16 13",
+    "user": "M20 21V19A4 4 0 0 0 16 15H8A4 4 0 0 0 4 19V21M12 11A4 4 0 1 0 12 3A4 4 0 1 0 12 11",
 }
 
 

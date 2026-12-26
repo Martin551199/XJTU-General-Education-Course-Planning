@@ -9,6 +9,7 @@ from pathlib import Path
 
 import quickjs
 
+from .auth import CredentialStore
 from .personal import Academic, scope_term
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,6 +106,7 @@ def merge(raw, bundled, current, *, official=False):
 class Model:
     def __init__(self, folder):
         self.folder = Path(folder)
+        self.auth = CredentialStore(self.folder)
         self.profile = self.folder / "profile.json"
         self.cache = self.folder / "courses.json"
         self.engine = Engine()

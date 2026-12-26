@@ -2,7 +2,6 @@
 
 import json
 import re
-import threading
 import urllib.error
 from pathlib import Path
 
@@ -74,9 +73,18 @@ def save_details(model, courses):
 
 def school(win, apply):
     d, l = dialog(win, "从交大同步到本机", 510, 210)
+    initial_msg = (
+        "正在同一登录窗口打开选课系统…"
+        if win.session.online
+        else (
+            "正在使用本地登录态自动同步通识课列表…"
+            if win.model.auth.has_session() or win.model.auth.has_credentials()
+            else "正在启动独立的 Edge 窗口…"
+        )
+    )
     job = {
         "state": "opening",
-        "message": "正在启动独立的 Edge 窗口…",
+        "message": initial_msg,
         "cancelled": False,
         "skip_details": False,
         "details": load_details(win.model),
@@ -93,21 +101,7 @@ def school(win, apply):
     skip.hide()
     l.addWidget(row(skip, None, button("取消同步", d.reject)))
 
-    def run():
-        try:
-            desktop_sync.run_browser_tasks(job)
-        except Exception:  # noqa: BLE001 - isolated browser worker
-            if job["state"] != "done":
-                desktop_sync.update(
-                    job, state="error", message="无法完成同步，请检查 Edge 和网络连接。"
-                )
-
     worker = win.session.submit_catalog(job)
-    if worker is None:
-        worker = threading.Thread(target=run, daemon=True)
-        worker.start()
-    else:
-        status.setText("正在同一登录窗口打开选课系统…")
 
     def check():
         with desktop_sync.LOCK:
@@ -190,7 +184,7 @@ def manage(win, direct=False):
                 notices.append(
                     f"已同步的个人课表属于 {term_full_label(m.academic.term)}，"
                     f"与新学期（{term_full_label(m.term)}）不一致，已暂停按旧课表避让。"
-                    "请到右上角「交大账号与同步」更新个人信息。"
+                    "请点击左下角账号卡片打开「交大账号与同步」更新个人信息。"
                 )
             if notices:
                 win.warn("\n".join(notices))
