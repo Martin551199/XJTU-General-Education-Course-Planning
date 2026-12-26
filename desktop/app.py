@@ -25,6 +25,7 @@ from desktop.jwxt import Session
 from desktop.model import ROOT, Model
 from desktop.personal import scope_badge
 from desktop.schedule import schedule
+from desktop.tour import TourOverlay
 from desktop.ui import (
     ACCENT,
     INK,
@@ -37,6 +38,15 @@ from desktop.ui import (
     number,
     row,
     svg,
+)
+from desktop.updater import (
+    cleanup_stale_updates,
+    fetch_latest_release,
+    is_newer,
+    normalize_version,
+    open_update_dialog,
+    show_check_error_dialog,
+    show_up_to_date_dialog,
 )
 
 STEPS = ["安排时段", "修读记录", "选课偏好", "志愿方案"]
@@ -164,6 +174,8 @@ class Window(QMainWindow):
         self.sub = label("", 14, MUTE, wrap=True)
         self.scope = label("", 14, INK, True)
         self.manual = None
+        self.update_button = button("", self.open_pending_update, "update")
+        self.update_button.hide()
         self.help_button = button("使用指南", self.open_guide, "help", "guide")
         self.help_button.setIconSize(QSize(14, 14))
         self.help_button.setShortcut("F1")
@@ -175,6 +187,7 @@ class Window(QMainWindow):
                 self.heading,
                 None,
                 self.scope,
+                self.update_button,
                 self.help_button,
                 gap=14,
             )
@@ -199,6 +212,17 @@ class Window(QMainWindow):
         self.l.addWidget(row(saved_icon, self.saved, None, self.back, self.next))
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
+        self._tour_checked = False
+        self._update_checked = False
+        self._update_busy = False
+        self._update_queue = queue.Queue()
+        self._update_timer = QTimer(self)
+        self._update_timer.timeout.connect(self._poll_update)
+        self._pending_update = None
+        self._deferred_update = None
+        self._update_callback = None
+        cleanup_stale_updates(self.model.folder / "updates")
+        self.tour = TourOverlay(self, on_finish=self._finish_tour)
         self.go(self.s["step"])
         if self.model.warnings:
             QTimer.singleShot(0, lambda: self.warn("\n".join(self.model.warnings)))
@@ -283,6 +307,117 @@ class Window(QMainWindow):
     def stop_tutorial(self):
         self.set_tutorial(False)
 
+    def _finish_tour(self):
+        if self.s.get("tour", True):
+            self.s["tour"] = False
+            self.save(False)
+        if self._deferred_update is not None:
+            release = self._deferred_update
+            self._deferred_update = None
+            QTimer.singleShot(150, lambda r=release: self.prompt_update(r))
+
+    def _maybe_start_tour(self):
+        if self.s.get("tour") and not self.pending:
+            self.tour.start(0)
+
+    def start_tour(self, force=False):
+        if self.pending:
+            return
+        if self.page != 0:
+            self.go(0)
+        if force or self.s.get("tour"):
+            layout = self.centralWidget().layout()
+            if layout is not None:
+                layout.activate()
+            self.tour.start(0)
+
+    def clear_pending_update(self):
+        self._pending_update = None
+        self._deferred_update = None
+        self.update_button.hide()
+
+    def open_pending_update(self):
+        if self._pending_update is not None:
+            self.prompt_update(self._pending_update)
+
+    def prompt_update(self, release, **dialog_kwargs):
+        applied = open_update_dialog(self, release, **dialog_kwargs)
+        if applied:
+            if self.manual is not None:
+                self.manual.close()
+            self.close()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+        return applied
+
+    def _auto_check_update(self):
+        if not self.isVisible() or self.testAttribute(Qt.WA_DontShowOnScreen):
+            return
+        self.check_updates(manual=False)
+
+    def check_updates(self, *, manual=False, fetcher=None, parent=None, on_done=None):
+        if self._update_busy:
+            if on_done:
+                on_done()
+            return
+        self._update_busy = True
+        self._update_callback = on_done
+        fetch = fetcher or fetch_latest_release
+
+        def task():
+            try:
+                release = fetch()
+                self._update_queue.put(("ok", release, manual, parent))
+            except Exception as exc:  # noqa: BLE001 - surface cleanly on manual check
+                self._update_queue.put(("error", str(exc), manual, parent))
+
+        threading.Thread(target=task, daemon=True).start()
+        self._update_timer.start(80)
+
+    def _poll_update(self):
+        if self._update_queue.empty():
+            return
+        self._update_timer.stop()
+        self._update_busy = False
+        callback = self._update_callback
+        self._update_callback = None
+        kind, payload, manual, parent = self._update_queue.get()
+        if callback:
+            callback()
+        if kind == "error":
+            if manual:
+                show_check_error_dialog(parent or self, payload)
+            return
+        release = payload
+        if not is_newer(release.tag):
+            self.clear_pending_update()
+            if manual:
+                show_up_to_date_dialog(parent or self, release)
+            return
+        skipped = normalize_version(self.s.get("skippedVersion", ""))
+        if not manual and skipped and skipped == normalize_version(release.version):
+            return
+        self._pending_update = release
+        self.update_button.setText(f"更新 v{release.version}")
+        self.update_button.setToolTip(f"发现新版本 v{release.version}，点击查看更新")
+        self.update_button.show()
+        if not manual and self.tour.active:
+            self._deferred_update = release
+            return
+        self.prompt_update(release)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._tour_checked:
+            self._tour_checked = True
+            if self.s.get("tour"):
+                QTimer.singleShot(0, self._maybe_start_tour)
+        if not self._update_checked:
+            self._update_checked = True
+            if not self.testAttribute(Qt.WA_DontShowOnScreen):
+                QTimer.singleShot(1500, self._auto_check_update)
+
     def open_guide(self):
         if self.manual is None:
             self.manual = Guide(self)
@@ -313,6 +448,8 @@ class Window(QMainWindow):
         if self.pending:
             self.nav[i].setChecked(i == self.page)
             return
+        if self.tour.active:
+            self.tour.abort()
         self.page = i
         if i < 4:
             self.s["step"] = i
@@ -408,6 +545,7 @@ class Window(QMainWindow):
         ):
             event.ignore()
             return
+        self._update_timer.stop()
         self.session.close()
         super().closeEvent(event)
 

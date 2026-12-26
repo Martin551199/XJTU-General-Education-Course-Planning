@@ -54,10 +54,13 @@ QPushButton#account:pressed {background:#d8d8d8;}
 QPushButton#help {background:#f3f3f3; color:#444; border:1px solid #d7d7d7; font-size:12px; font-weight:400; padding:5px 10px;}
 QPushButton#help:hover {background:#e6e6e6; color:#121212; border-color:#bdbdbd;}
 QPushButton#help:pressed {background:#d8d8d8;}
+QPushButton#update {background:#fdf2f1; color:#d52318; border:1px solid #e8b4b0; font-size:12px; font-weight:700; padding:5px 10px;}
+QPushButton#update:hover {background:#fae2df; border-color:#d52318;}
+QPushButton#update:pressed {background:#f3cdc8;}
 QPushButton#tab {padding:8px 12px; background:#efefef; border:1px solid #efefef; font-weight:400;}
 QPushButton#tab:hover {background:#ddd; border-color:#ddd;}
 QPushButton#tab:checked {background:#151515; border-color:#151515; color:white; font-weight:700;}
-QPushButton:focus,QPushButton#nav:focus,QPushButton#account:focus,QPushButton#help:focus,QPushButton#tab:focus,QPushButton#link:focus,QPushButton#add:focus,QPushButton#dismiss:focus,QPushButton#remove:focus {border-color:#d52318;}
+QPushButton:focus,QPushButton#nav:focus,QPushButton#account:focus,QPushButton#help:focus,QPushButton#update:focus,QPushButton#tab:focus,QPushButton#link:focus,QPushButton#add:focus,QPushButton#dismiss:focus,QPushButton#remove:focus {border-color:#d52318;}
 QPushButton#primary:focus {border-color:#171717;}
 QPushButton:disabled,QPushButton#tab:disabled,QPushButton#link:disabled,QPushButton#primary:disabled {background:#f2f2f2; color:#838383; border-color:#f2f2f2;}
 QLineEdit,QComboBox,QAbstractSpinBox,QTextEdit {background:#fff; border:1px solid #bbb; padding:8px 10px; selection-background-color:#171717; selection-color:white;}

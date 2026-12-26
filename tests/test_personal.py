@@ -235,6 +235,70 @@ class PersonalTests(unittest.TestCase):
         d.accept()
         self.assertIn("1-1-1", win.grid.school)
 
+    def test_academic_matches_past_term_archive_and_supplement_button(self):
+        # CORE100119 (国际经济学) was offered in 2026-2027-1 only; CORE999888 is unknown.
+        self.assertFalse(any(c["code"] == "CORE100119" for c in self.m.courses))
+        grades = [
+            {
+                "KCM": "国际经济学",
+                "KCH": "CORE100119",
+                "SFJG": "1",
+                "XF": "2",
+                "XNXQDM": "2026-2027-1",
+            },
+            {
+                "KCM": "早年停开通识课",
+                "KCH": "CORE999888",
+                "SFJG": "1",
+                "XF": "2",
+                "XNXQDM": "2023-2024-1",
+            },
+        ]
+        self.m.set_school(snapshot([], grades, {}))
+        by_code = {c["code"]: c for c in self.m.academic.completed}
+        self.assertEqual(by_code["CORE100119"]["module"], "全球视野与中国道路")
+        self.assertEqual(by_code["CORE100119"]["coreGroups"], ["经管类"])
+        self.assertEqual(by_code["CORE100119"]["department"], "经济与金融学院")
+        self.assertFalse(any("国际经济学" in w for w in self.m.academic.warnings))
+        self.assertEqual(by_code["CORE999888"]["module"], "待确认")
+        self.assertTrue(any("早年停开通识课" in w for w in self.m.academic.warnings))
+
+        before_audit = self.m.engine("audit", self.m.planning)
+        self.assertEqual(before_audit["groups"]["经管类"], 2)
+        self.assertTrue(any("模块未确认" in v for v in before_audit["violations"]))
+
+        app = QApplication.instance() or QApplication([])
+        win = Window(self.m)
+        win.setAttribute(Qt.WA_DontShowOnScreen)
+        win.show()
+        self.addCleanup(win.close)
+        win.go(1)
+        app.processEvents()
+
+        prefilled = []
+
+        def confirm_supplement():
+            dlg = app.activeModalWidget()
+            edits = dlg.findChildren(QLineEdit)
+            prefilled.append((edits[0].text(), edits[1].text()))
+            next(
+                b
+                for b in dlg.findChildren(QPushButton)
+                if b.text().strip() == "添加已修课"
+            ).click()
+
+        QTimer.singleShot(30, confirm_supplement)
+        next(
+            b
+            for b in win.content.findChildren(QPushButton)
+            if b.text().strip() == "补充模块"
+        ).click()
+        app.processEvents()
+        self.assertEqual(prefilled, [("早年停开通识课", "CORE999888")])
+        after_audit = self.m.engine("audit", self.m.planning)
+        self.assertEqual(after_audit["core"], 4)
+        self.assertFalse(after_audit["violations"])
+
     def test_dpapi_credential_store_and_dialog(self):
         self.assertEqual(mask_username("2212345678"), "221***78")
         self.assertEqual(mask_username("ab"), "a***")

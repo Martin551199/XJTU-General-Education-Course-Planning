@@ -236,6 +236,7 @@ def schedule(win):
         b.setChecked(i == 0)
         tabs.addButton(b, i)
         choices.append(b)
+    win.week_buttons = choices
     l.addWidget(
         row(
             *choices,

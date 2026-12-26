@@ -57,6 +57,7 @@ def build(output: Path = ROOT / "output"):
         "public/curriculum.js",
         "public/sync-core.js",
         "public/data/catalog.json",
+        "public/data/history-courses.json",
         "public/资料/基础通识类课程限选要求.jpg",
         "companion/school-helper.js",
     ]

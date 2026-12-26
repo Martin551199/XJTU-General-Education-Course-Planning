@@ -1,3 +1,4 @@
+import re
 import unicodedata
 from copy import deepcopy
 
@@ -113,21 +114,29 @@ def records(win):
                 course = win.model.by_id.get(entry) if retained else entry
                 tile, lines = box(gap=4, pad=12, kind="quiet")
                 name = course["name"] if course else entry
+                if i < len(win.s[key]):
+                    action = button("移除", lambda i=i: remove(i), "remove")
+                elif not retained and course and course.get("module") in ("", "待确认"):
+                    action = button(
+                        "补充模块", lambda c=course: forms.manual(win, c), "link"
+                    )
+                else:
+                    action = label("教务同步", 12, MUTE, True)
                 lines.addWidget(
                     row(
                         (label(name, 15, bold=True, wrap=True), 1),
-                        button("移除", lambda i=i: remove(i), "remove")
-                        if i < len(win.s[key])
-                        else label("教务同步", 12, MUTE, True),
+                        action,
                     )
                 )
                 if course:
                     code = course["id"] if retained else course["code"] or "手动录入"
-                    lines.addWidget(muted(f"{code}   ·   {course['credits']} 学分"))
+                    lines.addWidget(muted(f"{code}   ·   {course['credits']:g} 学分"))
                     sub = (
                         "\n".join([course["teachers"], *course["scheduleText"]])
                         if retained
-                        else TYPES[course["type"]] + "   " + course["module"]
+                        else TYPES[course["type"]]
+                        + "   "
+                        + (course["module"] or "模块待确认")
                     )
                 else:
                     sub = "课程库未找到此教学班，请移除并重新添加"
@@ -165,7 +174,11 @@ def norm(value):
 def picker(win, retained):
     d, l = dialog(win, "添加在修教学班" if retained else "从课程库添加已修课", 850, 570)
     search = QLineEdit()
-    search.setPlaceholderText("输入课程名、教师或课程号")
+    search.setPlaceholderText(
+        "输入课程名、教师或课程号"
+        if retained
+        else "输入课程名、课程号或模块（含往期已停开课程）"
+    )
     l.addWidget(search)
     t = table(
         [
@@ -180,25 +193,44 @@ def picker(win, retained):
     l.addWidget(t, 1)
     found = []
 
+    def past_badge(c):
+        if c.get("inCurrent", True):
+            return c["code"]
+        term = c.get("lastTerm", "")
+        if term:
+            try:
+                return f"{c['code']}\n往期开设 · {term_label(term)}"
+            except ValueError:
+                pass
+        return f"{c['code']}\n往期课程"
+
     def refresh():
         found.clear()
-        seen = set()
         q = norm(search.text())
-        for c in win.model.courses:
-            if (not retained and c["code"] in seen) or q not in norm(
-                c["name"] + c["id"] + c["teachers"]
-            ):
-                continue
-            seen.add(c["code"])
-            found.append(c)
+        if retained:
+            for c in win.model.courses:
+                if q not in norm(c["name"] + c["id"] + c["teachers"]):
+                    continue
+                found.append(c)
+        else:
+            for c in win.model.known_courses:
+                if q not in norm(
+                    c["name"] + c["code"] + c["module"] + TYPES.get(c["type"], "")
+                ):
+                    continue
+                found.append(c)
         fill(
             t,
             [
                 (
                     c["name"],
-                    c["id"] + "\n" + c["teachers"] if retained else c["code"],
-                    "\n".join(c["scheduleText"]) if retained else c["module"],
-                    c["credits"],
+                    c["id"] + "\n" + c["teachers"] if retained else past_badge(c),
+                    "\n".join(c["scheduleText"])
+                    if retained
+                    else (c["module"] or "模块待确认")
+                    + "\n"
+                    + TYPES.get(c["type"], ""),
+                    f"{c['credits']:g}",
                 )
                 for c in found
             ],
@@ -206,9 +238,21 @@ def picker(win, retained):
         if found:
             t.selectRow(0)
         submit.setEnabled(bool(found))
-        status.setText(
-            f"找到 {len(found)} 条记录" if found else "没有匹配课程，请换个关键词"
-        )
+        if found:
+            past_count = (
+                0 if retained else sum(1 for c in found if not c.get("inCurrent", True))
+            )
+            status.setText(
+                f"找到 {len(found)} 条记录（含 {past_count} 门往期停开课）"
+                if past_count
+                else f"找到 {len(found)} 条记录"
+            )
+        else:
+            status.setText(
+                "没有匹配课程，请换个关键词"
+                if retained
+                else "未找到匹配课程，可点「手动录入」直接添加"
+            )
 
     def add():
         if t.currentRow() < 0:
@@ -222,13 +266,33 @@ def picker(win, retained):
         win.save()
         win.go(1)
 
+    jump_manual = None
+
+    def open_manual():
+        nonlocal jump_manual
+        query = search.text().strip()
+        jump_manual = (
+            {"code": query.upper()}
+            if re.fullmatch(r"[A-Za-z]+\d+", query)
+            else {"name": query}
+            if query
+            else {}
+        )
+        d.accept()
+
     search.textChanged.connect(refresh)
     t.cellDoubleClicked.connect(lambda *_: add())
     status = muted("")
     submit = button("确认添加", add, "primary")
-    l.addWidget(row(status, None, button("取消", d.reject), submit))
+    controls = [(status, 1)]
+    if not retained:
+        controls.append(button("手动录入", open_manual, "link", "edit"))
+    controls.extend([button("取消", d.reject), submit])
+    l.addWidget(row(*controls))
     refresh()
     d.exec()
+    if jump_manual is not None:
+        forms.manual(win, jump_manual)
 
 
 def preferences(win):

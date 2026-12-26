@@ -174,6 +174,7 @@ def manage(win, direct=False):
         try:
             write_file(m.cache, dump(result["clean"]))
             save_details(m, result["clean"]["courses"])
+            m.save_archive(result["next"]["courses"], new_term)
             m.install(result["next"])
             win.refresh_scope()
             win.save()

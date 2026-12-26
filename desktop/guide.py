@@ -3,9 +3,11 @@
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout
+from shiboken6 import isValid
 
 from .model import ROOT
 from .ui import ACCENT, MUTE, box, button, dialog, label, row, scroll
+from .updater import APP_VERSION
 
 # Keep topic order aligned with Window.go so help opens at the current screen.
 TOPICS = [
@@ -114,6 +116,12 @@ class Guide(QDialog):
             nav.addWidget(b)
             self.links.append(b)
         nav.addStretch()
+        nav.addWidget(label(f"当前版本  v{APP_VERSION}", 12, MUTE))
+        self.check_update = button("检查更新", self.run_update_check, "link")
+        nav.addWidget(self.check_update)
+        self.replay_tour = button("重看操作指引", self.start_tour, "link")
+        nav.addWidget(self.replay_tour)
+        nav.addSpacing(4)
         self.tutorial = QCheckBox("显示顶部引导")
         self.tutorial.clicked.connect(window.set_tutorial)
         nav.addWidget(self.tutorial)
@@ -190,6 +198,25 @@ class Guide(QDialog):
         super().resizeEvent(event)
         if hasattr(self, "image"):
             self.fit()
+
+    def run_update_check(self):
+        win = self.parent()
+        self.check_update.setEnabled(False)
+        self.check_update.setText("正在检查…")
+
+        def done():
+            if isValid(self.check_update):
+                self.check_update.setEnabled(True)
+                self.check_update.setText("检查更新")
+
+        win.check_updates(manual=True, parent=self, on_done=done)
+
+    def start_tour(self):
+        win = self.parent()
+        self.close()
+        win.raise_()
+        win.activateWindow()
+        win.start_tour(force=True)
 
     def zoom(self):
         title = TOPICS[self.index][0] + " · 示例数据"

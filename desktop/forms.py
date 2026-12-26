@@ -21,21 +21,29 @@ def spin(value, maximum=120, integer=False):
     return b
 
 
-def manual(win):
+def manual(win, prefill=None):
+    prefill = prefill or {}
     d, l = dialog(win, "手动录入已修课程", 520, 430)
     form = QFormLayout()
     l.addLayout(form)
-    name = QLineEdit()
+    name = QLineEdit(str(prefill.get("name", "")))
     name.setMaxLength(100)
-    code = QLineEdit()
+    code = QLineEdit(str(prefill.get("code", "")).upper())
     code.setMaxLength(40)
-    credits = spin(2, 10)
+    credits = spin(float(prefill.get("credits") or 2), 10)
     credits.setMinimum(0.5)
     kind = combo(TYPES.values())
-    kind.setCurrentIndex(1)
+    prefill_type = prefill.get("type")
+    kind.setCurrentIndex(
+        list(TYPES).index(prefill_type) if prefill_type in TYPES else 1
+    )
     module = combo(win.model.modules)
+    if prefill.get("module") in win.model.modules:
+        module.setCurrentText(prefill["module"])
     econ = QCheckBox("已确认属于指定学院的经管类核心课")
+    econ.setChecked("经管类" in (prefill.get("coreGroups") or ()))
     innovation = QCheckBox("已获学院认定为创新创业课程")
+    innovation.setChecked(bool(prefill.get("entrepreneurship")))
     for title, item in [
         ("课程名", name),
         ("课程号（选填）", code),

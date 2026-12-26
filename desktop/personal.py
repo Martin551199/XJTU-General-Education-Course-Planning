@@ -229,7 +229,7 @@ def choose(c, choices):
 
 
 class Academic:
-    def __init__(self, data, catalog, term=DEFAULT_TERM):
+    def __init__(self, data, catalog, term=DEFAULT_TERM, archive=None):
         parse_term(term)
         self.target_term = term
         self.term = ""
@@ -249,9 +249,17 @@ class Academic:
                 f"教务课表为 {term_full_label(self.term)}，与当前课程库（{term_full_label(term)}）不一致，已暂停按旧课表避让"
             )
         by_code, by_name = {}, {}
+        ref_by_code, ref_by_name = {}, {}
         for item in catalog:
             by_code.setdefault(item["code"], []).append(item)
             by_name.setdefault(norm(item["name"]), []).append(item)
+            ref_by_code.setdefault(item["code"], item)
+            ref_by_name.setdefault(norm(item["name"]), item)
+        for item in archive or ():
+            if item.get("code"):
+                ref_by_code.setdefault(item["code"], item)
+            if item.get("name"):
+                ref_by_name.setdefault(norm(item["name"]), item)
         seen = set()
         for source in ("current", "history"):
             for raw in data.get(source, []):
@@ -287,9 +295,17 @@ class Academic:
                     if c["code"]
                     else by_name.get(norm(c["name"]), [])
                 )
+                ref = (
+                    ref_by_code.get(c["code"])
+                    if c["code"]
+                    else ref_by_name.get(norm(c["name"]))
+                )
                 if choices:
                     c["type"], c["code"] = choices[0]["type"], choices[0]["code"]
                     c["credits"] = c["credits"] or choices[0]["credits"]
+                elif ref:
+                    c["type"], c["code"] = ref["type"], ref["code"]
+                    c["credits"] = c["credits"] or ref["credits"]
                 if source == "current":
                     if self.term_mismatch:
                         continue
@@ -307,8 +323,9 @@ class Academic:
                 seen.add(identity(c))
                 self.earned.append(c)
                 if c["type"] in ("core", "elective") and c["credits"]:
-                    ref = choices[0] if choices else {}
-                    if not ref:
+                    meta = ref or {}
+                    module = meta.get("module") or "待确认"
+                    if module == "待确认":
                         self.warnings.append(
                             c["name"] + " 模块待确认，可手动录入同课程号补全"
                         )
@@ -318,10 +335,12 @@ class Academic:
                             "code": c["code"],
                             "type": c["type"],
                             "credits": c["credits"],
-                            "module": ref.get("module", "待确认"),
-                            "coreGroups": ref.get("coreGroups", []),
-                            "entrepreneurship": ref.get("entrepreneurship", False),
-                            "department": ref.get("department", ""),
+                            "module": module,
+                            "coreGroups": list(meta.get("coreGroups", [])),
+                            "entrepreneurship": bool(
+                                meta.get("entrepreneurship", False)
+                            ),
+                            "department": meta.get("department", ""),
                         }
                     )
                 elif c["type"]:

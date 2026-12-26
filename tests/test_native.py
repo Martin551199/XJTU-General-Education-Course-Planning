@@ -337,6 +337,111 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(self.m.term, "2026-2027-2")
         self.assertEqual(self.win.scope.text(), "2027 春    /    兴庆校区")
 
+    def test_past_term_completed_picker_and_cross_term_archive(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        from desktop.sync import manage
+
+        # Fall-only course CORE100109 is absent from Spring current classes,
+        # but selectable in completed picker and excluded from retained picker.
+        self.assertFalse(any(c["code"] == "CORE100109" for c in self.m.courses))
+        fall_course = next(c for c in self.m.known_courses if c["code"] == "CORE100109")
+        self.assertFalse(fall_course["inCurrent"])
+        self.assertEqual(fall_course["lastTerm"], "2026-2027-1")
+        self.win.go(1)
+
+        seen_badge = []
+
+        def pick_past():
+            d = self.app.activeModalWidget()
+            d.findChild(QLineEdit).setText("CORE100109")
+            self.app.processEvents()
+            tbl = d.findChild(QTableWidget)
+            self.assertEqual(tbl.rowCount(), 1)
+            seen_badge.append(tbl.item(0, 1).text())
+            self.click("确认添加", d)
+
+        QTimer.singleShot(30, pick_past)
+        self.click("＋ 添加已修课")
+        self.assertIn("2026 秋", seen_badge[0])
+        audit = self.m.engine("audit", self.m.state)
+        self.assertEqual(audit["core"], 2)
+        self.assertEqual(audit["modules"]["科学探索与技术创新"], 1)
+        self.assertEqual(audit["groups"]["创新类"], 2)
+        self.assertFalse(audit["violations"])
+
+        # Retained picker stays strictly current-term.
+        retained_rows = []
+
+        def check_retained():
+            d = self.app.activeModalWidget()
+            d.findChild(QLineEdit).setText("CORE100109")
+            self.app.processEvents()
+            retained_rows.append(d.findChild(QTableWidget).rowCount())
+            self.click("取消", d)
+
+        QTimer.singleShot(30, check_retained)
+        self.click("＋ 添加在修课")
+        self.assertEqual(retained_rows, [0])
+
+        # Unlisted discontinued course jumps straight to prefilled manual entry.
+        prefilled = []
+
+        def jump_to_manual():
+            d = self.app.activeModalWidget()
+            d.findChild(QLineEdit).setText("CORE888888")
+            self.app.processEvents()
+
+            def finish_manual():
+                md = self.app.activeModalWidget()
+                edits = md.findChildren(QLineEdit)
+                prefilled.append((edits[0].text(), edits[1].text()))
+                edits[0].setText("绝版通识测试课")
+                self.click("添加已修课", md)
+
+            QTimer.singleShot(40, finish_manual)
+            self.click("手动录入", d)
+
+        QTimer.singleShot(30, jump_to_manual)
+        self.click("＋ 添加已修课")
+        self.assertEqual(prefilled, [("", "CORE888888")])
+        self.assertTrue(
+            any(c["code"] == "CORE888888" for c in self.m.state["completed"])
+        )
+
+        # Syncing to a newer term persists previous-term courses in course-archive.json.
+        next_payload = {
+            "courses": [dict(self.m.data["courses"][0])],
+            "format": "xjtu-general-sync",
+            "source": "https://xkfw.xjtu.edu.cn",
+            "version": 1,
+            "complete": True,
+            "scope": "2027-2028学年 第一学期 1-16周兴庆校区",
+            "startedAt": "2026-12-26T09:36:00Z",
+            "capturedAt": "2026-12-26T09:37:00Z",
+            "pages": 1,
+            "total": 1,
+        }
+        with (
+            patch(
+                "desktop.sync.school",
+                lambda win, apply: apply(lambda: next_payload, official=True),
+            ),
+            patch("desktop.sync.QMessageBox.question", return_value=QMessageBox.Yes),
+        ):
+            manage(self.win, direct=True)
+            limit = time.monotonic() + 10
+            while self.win.pending and time.monotonic() < limit:
+                QTest.qWait(30)
+        self.assertTrue(self.m.archive_path.is_file())
+        reloaded = Model(self.tmp.name)
+        self.assertEqual(reloaded.term, "2027-2028-1")
+        spring_item = next(
+            c for c in reloaded.known_courses if c["code"] == "CORE100204"
+        )
+        self.assertFalse(spring_item["inCurrent"])
+        self.assertEqual(spring_item["lastTerm"], "2026-2027-2")
+
     def test_persistent_detail_cache(self):
         from desktop.sync import load_details, save_details
 
@@ -365,6 +470,84 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(
             next(self.m.folder.glob("profile-*.bak")).read_text(), "broken"
         )
+
+    def test_first_open_spotlight_tour_flow_and_replay(self):
+        from desktop.guide import Guide
+
+        tour = self.win.tour
+        self.assertTrue(tour.active)
+        self.assertEqual(tour.index, 0)
+        self.assertEqual(len(tour.steps), 6)
+        self.assertFalse(tour.prev_btn.isVisible())
+        self.assertTrue(tour.skip_btn.isVisible())
+        self.assertEqual(tour.next_btn.text(), "下一步")
+
+        for tutorial_on in (True, False):
+            self.win.set_tutorial(tutorial_on)
+            for width, height in ((960, 680), (1190, 810)):
+                self.win.resize(width, height)
+                self.app.processEvents()
+                bounds = self.win.rect()
+                for step_idx in range(len(tour.steps)):
+                    tour.index = step_idx
+                    tour._apply_step()
+                    self.app.processEvents()
+                    self.assertFalse(tour.spot_rect.isEmpty())
+                    self.assertTrue(bounds.contains(tour.spot_rect))
+                    self.assertTrue(bounds.contains(tour.card_rect))
+                    self.assertFalse(tour.card_rect.intersects(tour.spot_rect))
+                    self.assertIsNotNone(tour.arrow_side)
+        self.win.set_tutorial(True)
+
+        tour.start(0)
+        self.app.processEvents()
+        tour.next_btn.click()
+        self.assertEqual(tour.index, 1)
+        self.assertTrue(tour.prev_btn.isVisible())
+        QTest.keyClick(tour, Qt.Key_Left)
+        self.assertEqual(tour.index, 0)
+        QTest.keyClick(tour, Qt.Key_Right)
+        self.assertEqual(tour.index, 1)
+        for _ in range(len(tour.steps) - 2):
+            tour.next_btn.click()
+        self.assertEqual(tour.index, len(tour.steps) - 1)
+        self.assertFalse(tour.skip_btn.isVisible())
+        self.assertEqual(tour.next_btn.text(), "开始规划")
+        tour.next_btn.click()
+        self.assertFalse(tour.active)
+        self.assertFalse(Model(self.tmp.name).state["tour"])
+
+        reopened = Window(Model(self.tmp.name))
+        reopened.setAttribute(Qt.WA_DontShowOnScreen)
+        reopened.show()
+        self.app.processEvents()
+        self.addCleanup(reopened.close)
+        self.assertFalse(reopened.tour.active)
+
+        reopened.go(4)
+        reopened.manual = Guide(reopened)
+        reopened.manual.setAttribute(Qt.WA_DontShowOnScreen)
+        reopened.help_button.click()
+        reopened.manual.replay_tour.click()
+        self.app.processEvents()
+        self.assertEqual(reopened.page, 0)
+        self.assertTrue(reopened.tour.active)
+        self.assertEqual(reopened.tour.index, 0)
+        QTest.keyClick(reopened.tour, Qt.Key_Escape)
+        self.assertFalse(reopened.tour.active)
+
+    def test_tour_skip_and_legacy_profile_compat(self):
+        self.assertTrue(self.win.tour.active)
+        self.win.tour.skip_btn.click()
+        self.assertFalse(self.win.tour.active)
+        self.assertFalse(Model(self.tmp.name).state["tour"])
+
+        legacy = json.loads(self.m.profile.read_text(encoding="utf8"))
+        legacy.pop("tour", None)
+        self.m.profile.write_text(json.dumps(legacy), encoding="utf8")
+        reloaded = Model(self.tmp.name)
+        self.assertFalse(reloaded.warnings)
+        self.assertTrue(reloaded.state["tour"])
 
 
 class StartupTests(unittest.TestCase):
