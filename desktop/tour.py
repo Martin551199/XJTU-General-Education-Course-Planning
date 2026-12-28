@@ -78,7 +78,7 @@ def default_steps(win):
         ),
         TourStep(
             title="按周次切换视图",
-            description="先选「全学期」「前 8 周」「后 8 周」或「自选周次」，不同周次分开记录，斜纹代表部分周。",
+            description="先选「全学期」「前 8 周」「后 8 周」或「自选周次」按单周查看，斜纹代表部分周。",
             targets=lambda: getattr(win, "week_buttons", []),
             preferred=("bottom", "top", "right", "left"),
             pad=(5, 4),
@@ -320,6 +320,20 @@ class TourOverlay(QWidget):
         card_w = self.card.width()
         card_h = self.card.height()
         w, h = self.width(), self.height()
+
+        # With the top guide hidden, some font metrics leave too little room
+        # above the full grid. Highlight its first rows instead of obscuring them.
+        if (
+            self.spot_rect.width() > w // 2
+            and self.spot_rect.height() > h // 2
+            and self.spot_rect.top() < card_h + ARROW_HEIGHT + SPOT_GAP + OUTER_MARGIN
+        ):
+            self.spot_rect.setBottom(
+                min(
+                    self.spot_rect.bottom(),
+                    h - card_h - ARROW_HEIGHT - SPOT_GAP - OUTER_MARGIN - 1,
+                )
+            )
 
         if self.spot_rect.isEmpty():
             x = (w - card_w) // 2

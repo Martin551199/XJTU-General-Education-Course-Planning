@@ -1,6 +1,7 @@
 """Build the portable Windows distribution from the repository root."""
 
 import filecmp
+import hashlib
 import shutil
 from importlib.metadata import distribution
 from pathlib import Path
@@ -53,6 +54,11 @@ def package(output: Path):
             if file.is_file():
                 z.write(file, Path(NAME) / file.relative_to(output))
     tmp.replace(archive)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    archive.with_suffix(".zip.sha256").write_text(
+        f"{digest}  {archive.name}\n", encoding="utf-8", newline="\n"
+    )
 
 
 def build(output: Path = ROOT / "output"):

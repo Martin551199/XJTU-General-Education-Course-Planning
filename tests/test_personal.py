@@ -299,6 +299,25 @@ class PersonalTests(unittest.TestCase):
         self.assertEqual(after_audit["core"], 4)
         self.assertFalse(after_audit["violations"])
 
+    def test_locked_profile_pauses_sync_until_cleared(self):
+        from desktop.jwxt import Session
+
+        store = self.m.auth
+        store.profile_dir.mkdir()
+        (store.profile_dir / "test-marker").touch()
+        session = Session(store)
+        with (
+            patch("desktop.auth.shutil.rmtree", side_effect=PermissionError),
+            self.assertRaises(OSError),
+        ):
+            session.clear_auth()
+        self.assertTrue(store.clear_pending.exists())
+        with self.assertRaisesRegex(OSError, "清除"):
+            Session(store).refresh(2026)
+        session.clear_auth()
+        self.assertFalse(store.clear_pending.exists())
+        self.assertFalse(store.profile_dir.exists())
+
     def test_dpapi_credential_store_and_dialog(self):
         self.assertEqual(mask_username("2212345678"), "221***78")
         self.assertEqual(mask_username("ab"), "a***")

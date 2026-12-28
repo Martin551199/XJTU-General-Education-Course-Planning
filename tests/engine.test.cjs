@@ -68,7 +68,61 @@ test('blocking every semester slot yields no falsely feasible plan',()=>{
   assert.equal(P.generate(s,cs).plans.length,0);
 });
 test('one retained course with total target one produces no extra wishes',()=>{
-  const s=state();s.target=1;s.retained=[cs.find(c=>!P.eligible(c,state(),cs).length).id];assert.equal(P.generate(s,cs).plans.length,0);
+  const s=state();s.target=1;s.retained=[cs.find(c=>!P.eligible(c,state(),cs).length).id];
+  const r=P.generate(s,cs);assert.equal(r.plans.length,0);assert.equal(r.reason,'target_reached');
+});
+test('two retained courses respect 1-core + 2-elective semester cap when target is three',()=>{
+  // 1 core + 1 elective retained -> only elective recommendations remain.
+  const retained=['GNED107510[03]','CORE100204[01]'];
+  const fixed=cs.filter(x=>retained.includes(x.id));assert.equal(fixed.length,2);
+  const atCap=P.generate({...state(),retained,target:2},cs);
+  assert.equal(atCap.plans.length,0);assert.equal(atCap.reason,'target_reached');
+  const s={...state(),retained,target:3},r=P.generate(s,cs);
+  assert.ok(r.plans.length>=2);
+  const otherCore=cs.find(x=>x.type==='core'&&!retained.includes(x.id));
+  assert.ok(P.eligible(otherCore,s,cs).includes('本学期核心课已达 1 门上限'));
+  for(const p of r.plans){
+    assert.equal(p.courses.length,1);
+    assert.equal(p.courses[0].type,'elective');
+    assert.ok(!P.eligible(p.courses[0],s,cs).length);
+    assert.ok(!fixed.some(f=>P.conflict(p.courses[0],f)||P.same(p.courses[0],f)));
+    assert.ok(!P.audit([...fixed,...p.courses]).violations.length);
+  }
+  // 2 electives retained -> only core recommendations remain.
+  const twoElectives=[cs.find(x=>x.id==='GNED107510[03]')];
+  twoElectives.push(cs.find(x=>x.type==='elective'&&!P.same(x,twoElectives[0])&&!P.conflict(x,twoElectives[0])&&!P.eligible(x,state(),cs).length));
+  const s2={...state(),retained:twoElectives.map(x=>x.id),target:3};
+  const r2=P.generate(s2,cs);
+  assert.ok(r2.plans.length>=2);
+  const otherElec=cs.find(x=>x.type==='elective'&&!s2.retained.includes(x.id));
+  assert.ok(P.eligible(otherElec,s2,cs).includes('本学期选修课已达 2 门上限'));
+  for(const p of r2.plans){
+    assert.equal(p.courses.length,1);
+    assert.equal(p.courses[0].type,'core');
+  }
+});
+test('semester plans never exceed 1 core + 2 electives for targets two and three',()=>{
+  const r2=P.generate({...state(),target:2},cs);
+  assert.ok(r2.plans.length>=2);
+  for(const p of r2.plans){
+    assert.ok(p.courses.filter(x=>x.type==='core').length<=1);
+    assert.ok(p.courses.filter(x=>x.type==='elective').length<=2);
+  }
+  const s={...state(),target:3},r=P.generate(s,cs);
+  assert.ok(r.plans.length>=2);
+  for(const p of r.plans){
+    assert.equal(p.courses.length,3);
+    assert.equal(p.courses.filter(x=>x.type==='core').length,1);
+    assert.equal(p.courses.filter(x=>x.type==='elective').length,2);
+    for(let i=0;i<p.courses.length;i++){
+      assert.ok(!P.eligible(p.courses[i],s,cs).length);
+      for(let j=i+1;j<p.courses.length;j++){
+        assert.ok(!P.conflict(p.courses[i],p.courses[j]));
+        assert.ok(!P.same(p.courses[i],p.courses[j]));
+      }
+    }
+    assert.ok(!P.audit(p.courses).violations.length);
+  }
 });
 test('manually excluded courses are filtered from eligible and generated plans',()=>{
   const first=P.generate(state(),cs).plans[0].courses[0];

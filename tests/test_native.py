@@ -59,8 +59,11 @@ class NativeTests(unittest.TestCase):
         self.click("撤销")
         self.assertEqual(40, len(Model(self.tmp.name).state["busy"]))
         self.click("自选周次")
-        self.click("9")
-        self.assertEqual(7, len(g.weeks))
+        self.assertEqual({9}, g.weeks)
+        self.click("6")
+        self.assertEqual({6}, g.weeks)
+        self.click("10")
+        self.assertEqual({10}, g.weeks)
 
     def test_navigation_and_tutorial(self):
         self.assertTrue(self.win.guide.isVisible())
@@ -268,6 +271,77 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(len(self.m.local_reviews), 0)
         self.assertEqual(self.m.review_counts()["community"], 1)
         self.assertEqual(self.m.review_counts()["total"], 311)
+
+    def test_remote_edits_invalidate_result_and_preserve_draft(self):
+        from PySide6.QtWidgets import QTextEdit
+
+        from desktop.reviews import make_review_entry
+
+        self.win.open_review_form()
+        comment = self.win.content.findChild(QTextEdit)
+        comment.setPlainText("未提交的草稿")
+        course = self.m.courses[0]
+        entry = make_review_entry(
+            name=course["name"], code=course["code"], rating="强推", comment="测试"
+        )
+
+        def sync(items):
+            payload = {
+                "version": 1,
+                "updatedAt": "2026-12-27T16:00:00Z",
+                "reviews": items,
+            }
+            self.win._reviews_queue.put(("ok", payload, False))
+            self.win._poll_reviews()
+            self.assertIs(self.win.content.findChild(QTextEdit), comment)
+            self.assertEqual(comment.toPlainText(), "未提交的草稿")
+
+        sync([entry])
+        self.win.result = {"plans": []}
+        with patch.object(self.m, "rebuild_reviews") as rebuild:
+            sync([entry])
+            rebuild.assert_not_called()
+        self.assertIsNotNone(self.win.result)
+        sync([{**entry, "rating": "强避雷"}])
+        self.assertIsNone(self.win.result)
+        self.win.result = {"plans": []}
+        sync([])
+        self.assertIsNone(self.win.result)
+        with (
+            patch("desktop.model.write_file", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            self.m.add_local_review(entry)
+        self.assertEqual(self.m.local_reviews, [])
+
+    def test_newer_publication_prevents_stale_mirror_after_restart(self):
+        first = {"version": 1, "updatedAt": "2026-12-27T10:00:00Z", "reviews": []}
+        self.m.apply_remote_reviews(first)
+        last = {**first, "updatedAt": "2026-12-27T12:00:00Z"}
+        with patch.object(self.m, "rebuild_reviews") as rebuild:
+            self.m.apply_remote_reviews(last)
+            rebuild.assert_not_called()
+        restored = Model(self.tmp.name)
+        self.assertEqual(restored.community_cache["updatedAt"], last["updatedAt"])
+        stale = {
+            **first,
+            "reviews": [{"id": "issue-1", "name": "测试", "rating": "推荐"}],
+        }
+        for stamp in ("2026-12-27T11:00:00Z", "", "invalid"):
+            with self.subTest(stamp=stamp), self.assertRaises(ValueError):
+                restored.apply_remote_reviews({**stale, "updatedAt": stamp})
+        self.assertEqual(restored.community_cache, last)
+
+    def test_old_generation_cannot_restore_stale_plan(self):
+        callbacks = []
+        with patch.object(
+            self.win, "run", side_effect=lambda work, done: callbacks.append(done)
+        ):
+            self.win.go(3)
+            self.m.review_revision += 1
+            callbacks[0]({"plans": []})
+        self.assertEqual(len(callbacks), 2)
+        self.assertIsNone(self.win.result)
 
     def test_catalog_records(self):
         self.win.go(4)
@@ -698,6 +772,384 @@ class NativeTests(unittest.TestCase):
         reloaded = Model(self.tmp.name)
         self.assertFalse(reloaded.warnings)
         self.assertTrue(reloaded.state["tour"])
+
+    def test_schedule_grid_displays_course_names_and_categories(self):
+        from desktop.personal import snapshot
+        from desktop.schedule import COURSE_STYLES, PARTIAL_COURSE_STYLES, Grid
+
+        def make_row(name, code, nature, day, start, end, weeks="1" * 16, kxh=""):
+            return {
+                "KCM": name,
+                "KCH": code,
+                "KXH": kxh,
+                "KCXZDM_DISPLAY": nature,
+                "XF": "2",
+                "SKZC": weeks,
+                "SKXQ": str(day),
+                "KSJC": str(start),
+                "JSJC": str(end),
+                "SKJS": "示例教师",
+                "JASMC": "主楼A301",
+            }
+
+        fixed_course = self.m.by_id["CORE100102[01]"]
+        first_slot = fixed_course["sessions"][0]
+        fixed_weeks = "".join(
+            "1" if w in first_slot["weeks"] else "0" for w in range(1, 17)
+        )
+        rows = [
+            make_row("高等数学II-2", "MATH102", "必修", 1, 1, 2),
+            make_row("体育（羽毛球）", "PHED101", "选修", 4, 5, 6),
+            make_row("工程制图基础", "MECH101", "必修", 5, 5, 6, "1" * 8 + "0" * 8),
+            make_row("电工电子技术实验", "ELEC101", "必修", 5, 5, 6, "0" * 8 + "1" * 8),
+            make_row(
+                fixed_course["name"],
+                fixed_course["code"],
+                "基础通识类核心课",
+                first_slot["day"],
+                first_slot["start"],
+                first_slot["end"],
+                fixed_weeks,
+                kxh="1",
+            ),
+            make_row("制造与社会发展", "CORE100101", "基础通识类核心课", 4, 9, 10),
+        ]
+        self.m.set_school(snapshot(rows, [], {}))
+        self.win.go(0)
+        g = self.win.grid
+
+        req = g.cell_state(1, 1)
+        self.assertEqual(req["kind"], "required")
+        self.assertEqual(req["names"], ["高等数学II-2"])
+        self.assertEqual((req["bg"], req["fg"], req["bar"]), COURSE_STYLES["required"])
+
+        gen_fixed = g.cell_state(first_slot["day"], first_slot["start"])
+        self.assertEqual(gen_fixed["kind"], "general")
+        self.assertEqual(gen_fixed["names"], [fixed_course["name"]])
+        expected_fixed_style = (
+            PARTIAL_COURSE_STYLES["general"][:3]
+            if len(first_slot["weeks"]) < 16
+            else COURSE_STYLES["general"]
+        )
+        self.assertEqual(
+            (gen_fixed["bg"], gen_fixed["fg"], gen_fixed["bar"]),
+            expected_fixed_style,
+        )
+
+        gen_school = g.cell_state(4, 9)
+        self.assertEqual(gen_school["kind"], "general")
+        self.assertEqual(gen_school["names"], ["制造与社会发展"])
+        self.assertNotEqual(req["bg"], gen_school["bg"])
+
+        other = g.cell_state(4, 5)
+        self.assertEqual(other["kind"], "other")
+        self.assertEqual(other["names"], ["体育（羽毛球）"])
+        self.assertNotEqual(other["bg"], req["bg"])
+
+        split_all = g.cell_state(5, 5)
+        self.assertEqual(split_all["names"], ["工程制图基础", "电工电子技术实验"])
+        self.click("前 8 周")
+        self.assertEqual(g.cell_state(5, 5)["names"], ["工程制图基础"])
+        self.click("后 8 周")
+        self.assertEqual(g.cell_state(5, 5)["names"], ["电工电子技术实验"])
+        self.click("全学期")
+
+        tip = g.tooltip_text(1, 1)
+        self.assertIn("高等数学II-2（必修 · 1–16 周）", tip)
+        self.assertFalse(tip.endswith("\n"))
+
+        legend_texts = [w.text() for w in self.win.content.findChildren(QLabel)]
+        for expected in ("忙时", "部分周", "必修", "通识", "其他"):
+            self.assertIn(expected, legend_texts)
+
+        # Non-overlapping busy week does not trigger conflict; overlapping week does.
+        other_week = next(
+            (w for w in range(1, 17) if w not in first_slot["weeks"]), None
+        )
+        if other_week is not None:
+            g.busy.add(f"{other_week}-{first_slot['day']}-{first_slot['start']}")
+            self.assertEqual(
+                g.cell_state(first_slot["day"], first_slot["start"])["kind"], "general"
+            )
+        g.busy.add(
+            f"{first_slot['weeks'][0]}-{first_slot['day']}-{first_slot['start']}"
+        )
+        conflict = g.cell_state(first_slot["day"], first_slot["start"])
+        self.assertEqual(conflict["kind"], "conflict")
+        self.assertEqual(conflict["label"], "请核对")
+        self.assertIn(
+            "与在修课冲突", g.tooltip_text(first_slot["day"], first_slot["start"])
+        )
+
+        # Preview grid renders picks cleanly alongside named schedule cells.
+        preview_grid = Grid(
+            self.m.state,
+            self.m.fixed,
+            [self.m.by_id["CORE100103[01]"]],
+            school=self.m.academic.current,
+        )
+        p_slot = self.m.by_id["CORE100103[01]"]["sessions"][0]
+        pick_state = preview_grid.cell_state(p_slot["day"], p_slot["start"])
+        self.assertEqual(pick_state["kind"], "preview")
+        self.assertEqual(pick_state["label"], "志愿1")
+        preview_grid.resize(860, 480)
+        self.assertFalse(preview_grid.grab().isNull())
+
+    def test_schedule_distinguishes_lab_sessions_and_empty_nature(self):
+        from desktop.personal import snapshot
+        from desktop.schedule import COURSE_STYLES, PARTIAL_COURSE_STYLES
+
+        def row(name, code, section, day, start, end, weeks, location, **extra):
+            return {
+                "KCM": name,
+                "KCH": code,
+                "KXH": section,
+                "XF": "",
+                "SKZC": weeks,
+                "SKXQ": str(day),
+                "KSJC": str(start),
+                "JSJC": str(end),
+                "SKJS": "示例教师",
+                "JASMC": location,
+                **extra,
+            }
+
+        w_all = "1" * 16
+        w_6 = "0" * 5 + "1" + "0" * 10
+        w_10 = "0" * 9 + "1" + "0" * 6
+        w_last8 = "0" * 8 + "1" * 8
+        rows = [
+            row("电路", "ELEC321104", "05", 1, 1, 2, w_all, "主楼C-405"),
+            row("电路", "ELEC321104", "05", 4, 3, 4, w_all, "主楼C-405"),
+            row(
+                "电路",
+                "ELEC321104",
+                "05",
+                3,
+                7,
+                8,
+                w_6,
+                "电路实验室(东一西301)",
+            ),
+            row(
+                "【实】电路【综合实验2(第5分组)】",
+                "ELEC321104",
+                "05",
+                5,
+                5,
+                8,
+                w_10,
+                "主楼机房",
+            ),
+            row("大学物理实验I-1", "PHYS281809", "07", 2, 3, 4, w_all, "物理实验中心"),
+            row("能源互联网", "CORE100204", "01", 1, 9, 10, w_last8, "主楼A-204"),
+        ]
+        # Strip explicit lab flag from week-6 session to verify legacy profile.json compatibility.
+        snap = snapshot(rows, [], {})
+        for c in snap["current"]:
+            if c["code"] == "ELEC321104":
+                for s in c["sessions"]:
+                    if s["weeks"] == [6]:
+                        s.pop("lab", None)
+        self.m.set_school(snap)
+        self.win.go(0)
+        g = self.win.grid
+
+        # Theory slots keep course name "电路"; lab slots display "电路实验".
+        self.assertEqual(g.cell_state(1, 1)["names"], ["电路"])
+        self.assertEqual(g.cell_state(4, 3)["names"], ["电路"])
+        self.assertEqual(g.cell_state(3, 7)["names"], ["电路实验"])
+        self.assertEqual(g.cell_state(5, 5)["names"], ["电路实验"])
+        self.assertEqual(g.cell_state(2, 3)["names"], ["大学物理实验I-1"])
+        self.assertIn("电路实验（实验 · 6 周）", g.tooltip_text(3, 7))
+        self.assertIn("电路实验（实验 · 10 周）", g.tooltip_text(5, 5))
+
+        # Full-term view: every-week course is solid; partial-week courses have fine stripes.
+        full_req = g.cell_state(1, 1)
+        self.assertEqual(full_req["kind"], "required")
+        self.assertFalse(full_req["partial"])
+        self.assertIsNone(full_req["stripe"])
+        self.assertEqual(
+            (full_req["bg"], full_req["fg"], full_req["bar"]),
+            COURSE_STYLES["required"],
+        )
+
+        partial_lab = g.cell_state(3, 7)
+        self.assertTrue(partial_lab["partial"])
+        self.assertEqual(
+            (
+                partial_lab["bg"],
+                partial_lab["fg"],
+                partial_lab["bar"],
+                partial_lab["stripe"],
+            ),
+            PARTIAL_COURSE_STYLES["required"],
+        )
+
+        partial_gen = g.cell_state(1, 9)
+        self.assertEqual(partial_gen["kind"], "general")
+        self.assertTrue(partial_gen["partial"])
+        self.assertEqual(
+            (
+                partial_gen["bg"],
+                partial_gen["fg"],
+                partial_gen["bar"],
+                partial_gen["stripe"],
+            ),
+            PARTIAL_COURSE_STYLES["general"],
+        )
+
+        # In single-week mode ("自选周次"), picking another week jumps instead of unioning,
+        # and courses scheduled in that exact week show normal solid style.
+        self.click("自选周次")
+        self.assertEqual(g.weeks, {1})
+        self.assertEqual(g.cell_state(3, 7)["kind"], "empty")
+        self.assertEqual(g.cell_state(5, 5)["kind"], "empty")
+
+        self.click("6")
+        self.assertEqual(g.weeks, {6})
+        w6_lab = g.cell_state(3, 7)
+        self.assertEqual(w6_lab["names"], ["电路实验"])
+        self.assertFalse(w6_lab["partial"])
+        self.assertIsNone(w6_lab["stripe"])
+        self.assertEqual(
+            (w6_lab["bg"], w6_lab["fg"], w6_lab["bar"]),
+            COURSE_STYLES["required"],
+        )
+        self.assertEqual(g.cell_state(5, 5)["kind"], "empty")
+
+        self.click("10")
+        self.assertEqual(g.weeks, {10})
+        self.assertEqual(g.cell_state(3, 7)["kind"], "empty")
+        w10_lab = g.cell_state(5, 5)
+        self.assertEqual(w10_lab["names"], ["电路实验"])
+        self.assertFalse(w10_lab["partial"])
+        self.assertEqual(
+            (w10_lab["bg"], w10_lab["fg"], w10_lab["bar"]),
+            COURSE_STYLES["required"],
+        )
+        w10_gen = g.cell_state(1, 9)
+        self.assertFalse(w10_gen["partial"])
+        self.assertEqual(
+            (w10_gen["bg"], w10_gen["fg"], w10_gen["bar"]),
+            COURSE_STYLES["general"],
+        )
+
+        self.click("全学期")
+        legend_texts = [w.text() for w in self.win.content.findChildren(QLabel)]
+        self.assertIn("必修 / 课表", legend_texts)
+        self.assertIn("通识", legend_texts)
+        self.assertNotIn("其他", legend_texts)
+
+    def test_plan_snippet_ignores_requests_for_reviews(self):
+        from desktop.pages import _review_snippet
+
+        comments = [{"text": "蹲蹲"}, {"text": "同问！"}]
+        with patch.dict(self.m.data, {"reviews": [{"comments": comments}]}):
+            course = {"reviewIds": [0]}
+            self.assertNotIn("精选评价", _review_snippet(self.win, course))
+            comments.append({"text": "期末写小论文"})
+            self.assertIn("期末写小论文", _review_snippet(self.win, course))
+
+    def test_laboratory_listed_first_keeps_lecture_and_credit(self):
+        from desktop.personal import snapshot
+
+        common = {
+            "KCH": "ELEC321104",
+            "KXH": "05",
+            "SKXQ": "1",
+            "SKZC": "1111",
+            "KSJC": "1",
+            "JSJC": "2",
+        }
+        lab = dict(common, KCM="电路实验", SKXQ="2")
+        lecture = dict(common, KCM="电路", XF="3", KCXZDM_DISPLAY="必修")
+        for rows in ([lab, lecture], [lecture, lab]):
+            (item,) = snapshot(rows, [], {})["current"]
+            self.assertEqual(
+                (item["name"], item["credits"], item["nature"]), ("电路", 3, "必修")
+            )
+            self.assertEqual(
+                {s["day"]: s.get("lab", False) for s in item["sessions"]},
+                {1: False, 2: True},
+            )
+
+    def test_manual_retained_limits_and_legacy_data(self):
+        for kind, count in (("core", 1), ("elective", 2)):
+            with self.subTest(kind=kind):
+                distinct = {c["code"]: c for c in self.m.courses if c["type"] == kind}
+                choices = list(distinct.values())[: count + 1]
+                self.m.state["retained"] = []
+                for course in choices[:-1]:
+                    self.m.add(course, True)
+                with self.assertRaisesRegex(ValueError, "上限"):
+                    self.m.add(choices[-1], True)
+                self.assertEqual(len(self.m.state["retained"]), count)
+                self.m.state["retained"].append(choices[-1]["id"])
+                result = self.m.engine("generate", self.m.planning)
+                self.assertEqual(result["reason"], "invalid_retained")
+                self.assertFalse(result["plans"])
+
+    def test_two_retained_courses_can_plan_more_and_three_way_conflict_checked(self):
+        piano = self.m.by_id["GNED107510[03]"]
+        energy = self.m.by_id["CORE100204[01]"]
+        self.m.add(piano, True)
+        self.m.add(energy, True)
+        self.assertEqual(self.m.state["target"], 2)
+
+        # Preferences page exposes 1/2/3 门 with 1 门 disabled and 2/3 门 enabled.
+        self.win.go(2)
+        btns = {
+            b.text().strip(): b
+            for b in self.win.content.findChildren(QPushButton)
+            if b.text().strip().endswith("门")
+        }
+        self.assertEqual(set(btns), {"1 门", "2 门", "3 门"})
+        self.assertFalse(btns["1 门"].isEnabled())
+        self.assertTrue(btns["2 门"].isEnabled())
+        self.assertTrue(btns["3 门"].isEnabled())
+
+        # Plans page at target=2 offers direct one-click bump to elective wish (3 门).
+        self.win.go(3)
+        limit = time.monotonic() + 30
+        while self.win.pending and time.monotonic() < limit:
+            QTest.qWait(50)
+        self.assertEqual(self.win.result["plans"], [])
+        self.assertEqual(self.win.result.get("reason"), "target_reached")
+        self.click("再排 1 门选修（设为 3 门）")
+        limit = time.monotonic() + 30
+        while self.win.pending and time.monotonic() < limit:
+            QTest.qWait(50)
+        self.assertEqual(self.m.state["target"], 3)
+        self.assertEqual(Model(self.tmp.name).state["target"], 3)
+        self.assertTrue(self.win.result["plans"])
+        for plan in self.win.result["plans"]:
+            self.assertEqual(len(plan["courses"]), 1)
+            self.assertEqual(plan["courses"][0]["type"], "elective")
+
+        # Adding a 3rd retained course that conflicts with the 2nd (not 1st) must be caught.
+        conflict_with_energy = next(
+            c
+            for c in self.m.courses
+            if c["id"] not in (piano["id"], energy["id"])
+            and c["type"] == "elective"
+            and c["code"] not in (piano["code"], energy["code"])
+            and any(
+                s["day"] == 1
+                and s["start"] <= 10
+                and s["end"] >= 9
+                and any(w >= 9 for w in s["weeks"])
+                for s in c["sessions"]
+            )
+            and not any(
+                s["day"] in (2, 3) and s["start"] <= 4 and s["end"] >= 3
+                for s in c["sessions"]
+            )
+        )
+        self.m.add(conflict_with_energy, True)
+        res = self.m.engine("generate", self.m.planning)
+        self.assertEqual(res["plans"], [])
+        self.assertIn("冲突", res["message"])
 
 
 class StartupTests(unittest.TestCase):

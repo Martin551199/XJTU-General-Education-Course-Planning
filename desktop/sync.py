@@ -101,7 +101,12 @@ def school(win, apply):
     skip.hide()
     l.addWidget(row(skip, None, button("取消同步", d.reject)))
 
-    worker = win.session.submit_catalog(job)
+    try:
+        worker = win.session.submit_catalog(job)
+    except OSError as exc:
+        d.deleteLater()
+        win.warn(exc)
+        return
 
     def check():
         with desktop_sync.LOCK:

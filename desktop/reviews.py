@@ -16,7 +16,7 @@ from .updater import APP_VERSION, REPO
 
 TENCENT_DOC_URL = "https://docs.qq.com/form/page/DYXpVd09wUEFKZFBD"
 GITHUB_ISSUE_NEW_URL = f"https://github.com/{REPO}/issues/new"
-REVIEW_LABEL = "course-review"
+ISSUE_URL_LIMIT = 6500
 COMMUNITY_REVIEWS_URLS = (
     f"https://raw.githubusercontent.com/{REPO}/main/public/data/community-reviews.json",
     f"https://cdn.jsdelivr.net/gh/{REPO}@main/public/data/community-reviews.json",
@@ -195,6 +195,11 @@ def parse_community_payload(payload: dict) -> dict:
         seen_ids.add(norm["id"])
         clean.append(norm)
     updated_at = str(payload.get("updatedAt") or "").strip()[:40]
+    if updated_at:
+        try:
+            datetime.fromisoformat(updated_at).astimezone()
+        except (ValueError, OverflowError, OSError) as exc:
+            raise ValueError("社区评价发布时间无效") from exc
     return {"version": 1, "updatedAt": updated_at, "reviews": clean}
 
 
@@ -340,6 +345,8 @@ def fetch_community_reviews(
                 if len(raw) > MAX_REVIEW_BYTES:
                     raise ValueError("社区评价文件过大")
                 parsed = parse_community_payload(json.loads(raw.decode("utf-8")))
+                if not parsed["updatedAt"]:
+                    raise ValueError("社区评价缺少发布时间")
                 parsed["mirror"] = url
                 return parsed
         except urllib.error.HTTPError as exc:
@@ -380,7 +387,7 @@ def build_issue_body(entry: dict) -> str:
         "### 详细评价",
         entry["comment"],
         "",
-        "<!-- 请保留下方结构化数据块，提交后 GitHub Actions 将自动校验并合入全员同步评价库 -->",
+        "<!-- 请保留下方结构化数据块，首次提交通过校验后收录，修改需重新审核 -->",
         "```json xjtu-review",
         json_block,
         "```",
@@ -391,16 +398,11 @@ def build_issue_body(entry: dict) -> str:
 def build_github_issue_url(entry: dict) -> str:
     title = f"[课程评价] {entry['name']} · {entry['rating']}"
     body = build_issue_body(entry)
-    params = urllib.parse.urlencode(
-        {"title": title, "labels": REVIEW_LABEL, "body": body}
-    )
+    params = urllib.parse.urlencode({"title": title, "body": body})
     url = f"{GITHUB_ISSUE_NEW_URL}?{params}"
-    if len(url) > 7500:
-        trimmed = dict(entry, comment=entry["comment"][:800])
-        params = urllib.parse.urlencode(
-            {"title": title, "labels": REVIEW_LABEL, "body": build_issue_body(trimmed)}
-        )
-        url = f"{GITHUB_ISSUE_NEW_URL}?{params}"
+    if len(url) > ISSUE_URL_LIMIT:
+        # The caller offers the full text on the clipboard before opening this page.
+        url = GITHUB_ISSUE_NEW_URL + "?" + urllib.parse.urlencode({"title": title})
     return url
 
 
@@ -491,5 +493,9 @@ def submit_to_endpoint(
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise ValueError(f"无法连接评价提交接口：{exc}") from exc
     if not isinstance(data, dict) or not data.get("ok"):
-        raise ValueError(str((data or {}).get("error") or "云端接口返回异常"))
+        raise ValueError(
+            str(data.get("error") or "云端接口返回异常")
+            if isinstance(data, dict)
+            else "云端接口返回异常"
+        )
     return data

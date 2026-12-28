@@ -20,6 +20,38 @@ _TERM_MAP = {
     "春": "2",
     "夏": "3",
 }
+_LAB_PREFIX_RE = re.compile(r"^\s*(?:【实】|\[实\]|（实）|\(实\))\s*")
+_LAB_SUFFIX_RE = re.compile(r"^(.*?)\s*【([^【】]+)】(?:\s*-\d+)?\s*$")
+_LAB_LOCATION_TOKENS = ("实验室", "实验中心", "实验楼", "实验机房")
+
+
+def _parse_lab_name(raw_name):
+    text = str(raw_name or "").strip()
+    is_lab = bool(_LAB_PREFIX_RE.match(text))
+    if not is_lab:
+        return text, False, ""
+    stripped = _LAB_PREFIX_RE.sub("", text, count=1).strip()
+    match = _LAB_SUFFIX_RE.match(stripped)
+    if match and match[1].strip():
+        return match[1].strip(), True, match[2].strip()
+    return stripped or text, True, ""
+
+
+def _row_lab_info(row):
+    base_name, name_is_lab, project = _parse_lab_name(row.get("KCM", ""))
+    detail = str(row.get("SYXMMC") or "").strip() or project
+    flag = any(
+        str(row.get(k) or "").strip().lower() in ("1", "true", "是")
+        for k in ("SFSY", "SFXY")
+    )
+    method = " ".join(
+        str(row.get(k) or "")
+        for k in ("SKFSDM_DISPLAY", "SKFS", "KCLXDM_DISPLAY", "KCLX")
+    )
+    location = str(row.get("JASMC") or "")
+    loc_is_lab = any(token in location for token in _LAB_LOCATION_TOKENS)
+    is_lab = name_is_lab or bool(detail) or flag or ("实验" in method) or loc_is_lab
+    return base_name, is_lab, detail
 
 
 def parse_term(term):
@@ -87,7 +119,7 @@ def earlier_terms(cohort, grades, term=DEFAULT_TERM):
 
 
 def record(row, term=None):
-    name = row["KCM"].strip()
+    name, _, _ = _parse_lab_name(row["KCM"])
     if not name or (term and row.get("XNXQDM") and row["XNXQDM"] != term):
         raise ValueError("课程名称或学期异常，已保留原记录。")
     match = re.search(r"([A-Za-z]+\d+)\s*[\[【(（](\d+)", row.get("JXBMC", ""))
@@ -149,13 +181,19 @@ def session(row):
     day, start, end = (int(row[k]) for k in ("SKXQ", "KSJC", "JSJC"))
     if not (1 <= day <= 7 and 1 <= start <= end <= 24):
         raise ValueError("课表节次无法识别")
-    return {
+    _, is_lab, detail = _row_lab_info(row)
+    slot = {
         "weeks": [i for i, b in enumerate(bits, 1) if b == "1"],
         "day": day,
         "start": start,
         "end": end,
         "location": row.get("JASMC", ""),
     }
+    if is_lab:
+        slot["lab"] = True
+    if detail:
+        slot["detail"] = detail
+    return slot
 
 
 def identity(course):
@@ -165,13 +203,24 @@ def identity(course):
 def snapshot(schedule, grades, previous, term=DEFAULT_TERM):
     parse_term(term)
     active, history = {}, {}
+    rows = []
     for row in schedule:
         c = record(row, term)
         key = (identity(c), c["section"])
-        group = active.setdefault(key, c)
+        rows.append((key, c, row))
+        group = active.setdefault(key, c.copy())
         group["status"] = "在修"
+        # A lab may be listed before the lecture and lack its credit or nature.
+        if "实验" in group["name"] and "实验" not in c["name"]:
+            group["name"] = c["name"]
+        for field in ("type", "credits", "nature", "teachers"):
+            group[field] = group[field] or c[field]
+    for key, c, row in rows:
+        group = active[key]
         if any(row.get(k) for k in ("SKZC", "SKXQ", "KSJC", "JSJC")):
             slot = session(row)
+            if "实验" in c["name"] and "实验" not in group["name"]:
+                slot["lab"] = True
             if slot not in group["sessions"]:
                 group["sessions"].append(slot)
     for old_term, rows in previous.items():
@@ -288,6 +337,8 @@ class Academic:
                         and 1 <= slot["start"] <= slot["end"] <= 24
                         and all(1 <= w <= 64 for w in slot["weeks"])
                         and isinstance(slot["location"], str)
+                        and isinstance(slot.get("lab", False), bool)
+                        and isinstance(slot.get("detail", ""), str)
                     ):
                         raise ValueError("课表时间无效")
                 choices = (

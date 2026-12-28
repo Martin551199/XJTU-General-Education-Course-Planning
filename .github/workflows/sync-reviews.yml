@@ -2,107 +2,85 @@ name: Sync Course Reviews
 
 on:
   issues:
-    types: [opened, edited, labeled]
+    types: [opened, labeled]
 
-permissions:
-  contents: write
-  issues: write
-
-concurrency:
-  group: sync-course-reviews
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
-  merge-review:
-    if: contains(github.event.issue.labels.*.name, 'course-review') && !contains(github.event.issue.labels.*.name, 'review-rejected')
+  validate:
+    if: >-
+      !contains(github.event.issue.labels.*.name, 'review-rejected') &&
+      ((github.event.action == 'opened' &&
+        (startsWith(github.event.issue.title, '[课程评价]') ||
+         contains(github.event.issue.labels.*.name, 'course-review'))) ||
+       (github.event.action == 'labeled' && github.event.label.name == 'review-approved' &&
+        github.actor == github.repository_owner))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the event without repository write access
+        run: python3 -m scripts.sync_reviews_from_issue --event --check-only
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sync-course-reviews
+      queue: max
+    permissions:
+      contents: write
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
         with:
-          python-version: "3.12"
+          ref: main
+      - name: Ignore stale events and reviews withdrawn while queued
+        id: current
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const event = context.payload.issue;
+            const {data: live} = await github.rest.issues.get({...context.repo, issue_number: event.number});
+            const labels = live.labels.map(item => item.name);
+            const valid = live.body === event.body && !labels.includes("review-rejected") &&
+              (context.payload.action === "opened" ? live.state === "open" : labels.includes("review-approved"));
+            core.setOutput("valid", String(valid));
+      - name: Merge the validated record into the public data file
+        if: steps.current.outputs.valid == 'true'
+        run: |
+          python3 -m scripts.sync_reviews_from_issue --event
+          file=public/data/community-reviews.json
+          git add -- "$file"
+          if ! git diff --cached --quiet -- "$file"; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore(reviews): merge approved course review" -- "$file"
+            git push origin HEAD:main
+          fi
+    outputs:
+      current: ${{ steps.current.outputs.valid }}
 
-      - name: Parse and merge review
-        id: merge
+  notify:
+    needs: [validate, publish]
+    if: always() && (needs.validate.result == 'failure' || (needs.publish.result == 'success' && needs.publish.outputs.current == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v7
         env:
-          ISSUE_BODY: ${{ github.event.issue.body }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib, subprocess, sys
-
-          body_file = pathlib.Path("/tmp/issue_body.txt")
-          body_file.write_text(os.environ.get("ISSUE_BODY", ""), encoding="utf-8")
-          proc = subprocess.run(
-              [
-                  sys.executable,
-                  "scripts/sync_reviews_from_issue.py",
-                  "--body-file",
-                  str(body_file),
-                  "--issue-number",
-                  os.environ.get("ISSUE_NUMBER", "0"),
-              ],
-              capture_output=True,
-              text=True,
-          )
-          out_path = pathlib.Path(os.environ["GITHUB_OUTPUT"])
-          if proc.returncode != 0:
-              err = (proc.stderr or proc.stdout or "格式校验失败").strip().replace("\n", " ")
-              out_path.write_text(f"ok=false\nerror={err}\n", encoding="utf-8")
-              sys.exit(0)
-          data = json.loads(proc.stdout.strip())
-          out_path.write_text(
-              f"ok=true\nchanged={'true' if data['changed'] else 'false'}\ntotal={data['total']}\nname={data['name']}\nrating={data['rating']}\n",
-              encoding="utf-8",
-          )
-          PY
-
-      - name: Commit updated community-reviews.json
-        if: steps.merge.outputs.ok == 'true' && steps.merge.outputs.changed == 'true'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add public/data/community-reviews.json
-          git commit -m "chore(reviews): merge review #${{ github.event.issue.number }}"
-          git pull --rebase origin main
-          git push origin main
-
-      - name: Comment and close merged issue
-        if: steps.merge.outputs.ok == 'true'
-        uses: actions/github-script@v7
+          VALIDATION: ${{ needs.validate.result }}
         with:
           script: |
-            const name = `${{ steps.merge.outputs.name }}`;
-            const rating = `${{ steps.merge.outputs.rating }}`;
-            const total = `${{ steps.merge.outputs.total }}`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body: `已自动校验并收录 **《${name}》（${rating}）** 的评价！当前社区共建评价共 **${total}** 条，所有用户在下次打开应用时将自动同步。感谢分享！`,
-            });
-            await github.rest.issues.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              state: "closed",
-              state_reason: "completed",
-            });
-
-      - name: Notify validation error
-        if: steps.merge.outputs.ok != 'true'
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const err = `${{ steps.merge.outputs.error }}`;
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body: `自动收录未通过校验：${err}\n\n请保留应用生成的 \`\`\`json xjtu-review\`\`\` 代码块，或按「课程名称 / 推荐等级 / ### 详细评价」格式修改后保存，系统将自动重新校验。`,
-            });
+            const params = {...context.repo, issue_number: context.issue.number};
+            const {data: live} = await github.rest.issues.get(params);
+            if (live.body !== context.payload.issue.body || live.labels.some(x => x.name === "review-rejected")) return;
+            const ok = process.env.VALIDATION === "success";
+            const body = ok ? "评价已收录，客户端下次同步后生效。修改需要维护者重新审核。" :
+              "格式校验未通过。请检查课程名称（1–120 字）、推荐等级和详细评价（1–2000 字）。如有 JSON 数据块，请同步修改其中的对应字段，再请维护者审核。";
+            await github.rest.issues.createComment({...params, body});
+            if (ok) await github.rest.issues.update({...params, state: "closed", state_reason: "completed"});

@@ -1,11 +1,13 @@
 """Unit tests for community review sync, dual-channel submission, and repo scripts."""
 
 import json
+import os
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from desktop.reviews import (
     TENCENT_DOC_URL,
@@ -20,10 +22,57 @@ from desktop.reviews import (
     submit_to_endpoint,
 )
 from scripts.import_reviews_csv import import_csv, import_file
-from scripts.sync_reviews_from_issue import parse_issue_review, upsert_review
+from scripts.sync_reviews_from_issue import main, parse_issue_review, upsert_review
 
 
 class ReviewsLogicTests(unittest.TestCase):
+    def test_workflow_first_review_and_moderated_edits(self):
+        with tempfile.TemporaryDirectory() as td:
+            event_path = Path(td) / "event.json"
+            dest = Path(td) / "output.json"
+            review = make_review_entry(
+                name="艺术 '与' 科学", rating="推荐", comment="示例"
+            )
+            event = {
+                "action": "opened",
+                "issue": {
+                    "number": 24,
+                    "body": build_issue_body(review),
+                    "labels": [],
+                    "created_at": "2026-12-27T14:00:00Z",
+                },
+                "sender": {"login": "student"},
+                "repository": {"owner": {"login": "owner"}},
+            }
+
+            def run(*flags):
+                event_path.write_text(json.dumps(event), encoding="utf-8")
+                with (
+                    patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(event_path)}),
+                    patch("builtins.print"),
+                ):
+                    return main(["--event", "--target", str(dest), *flags])
+
+            self.assertEqual(run("--check-only"), 0)
+            self.assertFalse(dest.exists())
+            self.assertEqual(run(), 0)
+            event["issue"]["body"] = build_issue_body(dict(review, comment="其他意见"))
+            event["action"] = "edited"
+            with self.assertRaises(ValueError):
+                run()
+            event.update(action="labeled", label={"name": "review-approved"})
+            with self.assertRaises(ValueError):
+                run()
+            event["sender"]["login"] = "owner"
+            self.assertEqual(run(), 0)
+            data = json.loads(dest.read_bytes())["reviews"]
+            self.assertEqual(len(data), 1)
+            self.assertEqual(data[0]["comment"], "其他意见")
+            self.assertEqual(data[0]["id"], "issue-24")
+            review["name"] = "换行\n名称"
+            with self.assertRaises(ValueError):
+                parse_issue_review(build_issue_body(review), issue_number=27)
+
     def test_url_allowlist_and_entry_validation(self):
         self.assertTrue(
             is_allowed_review_url(
@@ -71,7 +120,7 @@ class ReviewsLogicTests(unittest.TestCase):
         )
         url = build_github_issue_url(entry)
         self.assertTrue(url.startswith("https://github.com/"))
-        self.assertIn("labels=course-review", url)
+        self.assertNotIn("labels=", url)
 
         row_tsv = format_tencent_row(entry)
         cols = row_tsv.split("\t")
@@ -84,8 +133,8 @@ class ReviewsLogicTests(unittest.TestCase):
         # Round-trip through the GitHub Action parser.
         body = build_issue_body(entry)
         parsed = parse_issue_review(body, issue_number=42)
-        self.assertEqual(parsed["id"], entry["id"])
-        self.assertEqual(parsed["code"], "GNED100101" if False else "GNED100116")
+        self.assertEqual(parsed["id"], "issue-42")
+        self.assertEqual(parsed["code"], "GNED100116")
         self.assertEqual(parsed["rating"], "强推")
         self.assertEqual(parsed["value"], 5)
         self.assertEqual(parsed["issueNumber"], 42)
@@ -117,6 +166,52 @@ class ReviewsLogicTests(unittest.TestCase):
             self.assertEqual(total3, 2)
             payload = parse_community_payload(json.loads(target.read_text("utf-8")))
             self.assertEqual(len(payload["reviews"]), 2)
+
+    def test_issue_identity_and_long_comment(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        entry = make_review_entry(name="音乐欣赏", rating="强避雷", comment="测" * 2000)
+        params = parse_qs(urlsplit(build_github_issue_url(entry)).query)
+        self.assertNotIn("body", params)
+        body = build_issue_body(entry)
+        first = parse_issue_review(body, issue_number=1)
+        second = parse_issue_review(body, issue_number=2)
+        self.assertEqual(first["comment"], entry["comment"])
+        overlong = build_issue_body({**entry, "comment": entry["comment"] + "字"})
+        for invalid in (overlong, overlong.split("<!--")[0]):
+            with self.assertRaisesRegex(ValueError, "2000"):
+                parse_issue_review(invalid, issue_number=3)
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "test.json"
+            upsert_review(dest, first)
+            self.assertEqual(
+                upsert_review(dest, dict(second, id=first["id"])), (True, 2)
+            )
+            self.assertEqual(
+                upsert_review(dest, dict(second, comment="修改")), (True, 2)
+            )
+            data = json.loads(dest.read_bytes())["reviews"]
+            self.assertEqual(data[0], first)
+            self.assertEqual(data[1]["comment"], "修改")
+
+    def test_rating_imports(self):
+        from scripts.review_fields import RATING_VALUES
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "ratings.csv"
+            dst = Path(td) / "ratings.json"
+            rows = ["课程名称,推荐等级,详细评价"]
+            for label, n in RATING_VALUES.items():
+                rows.append(f"示例{n},{label}（{n}分）,示例")
+                entry = make_review_entry(name="示例", rating=label, comment="示例")
+                body = build_issue_body(entry).split("<!--")[0]
+                self.assertEqual(parse_issue_review(body, issue_number=n)["value"], n)
+            dest.write_text("\n".join(rows), encoding="utf-8-sig")
+            self.assertEqual(import_csv(dest, dst), (5, 5))
+            self.assertEqual(
+                [i["value"] for i in json.loads(dst.read_bytes())["reviews"]],
+                [5, 4, 3, 2, 1],
+            )
 
     def test_merge_reviews_deduplicates_local_and_remote(self):
         base = [

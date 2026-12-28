@@ -5,27 +5,36 @@
   const text=(v,max=200)=>{if(typeof v!=='string'||v.length>max)throw Error('同步数据字段格式不正确');return v.trim();};
   const number=(v,max,nullable=false)=>{if(nullable&&v===null)return null;if(typeof v!=='number'||!Number.isFinite(v)||v<0||v>max)throw Error('同步数据数值无效');return v;};
   const norm=s=>String(s||'').normalize('NFKC').replace(/[^\p{L}\p{N}]/gu,'').toLowerCase();
-  function scoreCourseReviews(c,reviews){
-    const reviewIds=[],relatedReviewIds=[];
-    const courseCode=String(c.code||'').trim().toUpperCase();
-    const courseNorm=norm(c.name);
+  function indexReviews(reviews){
+    const byName=new Map(),byCode=new Map(),related=new Map(),cache=new Map();
+    function add(map,key,i){
+      if(!map.has(key))map.set(key,[]);
+      map.get(key).push(i);
+    }
     reviews.forEach((r,i)=>{
-      const rCode=String(r.code||'').trim().toUpperCase();
-      if((rCode&&courseCode&&rCode===courseCode)||norm(r.name)===courseNorm)reviewIds.push(i);
-      else if(norm(String(r.name||'').split(/[（(]/)[0])===courseNorm)relatedReviewIds.push(i);
+      const code=String(r.code||'').trim().toUpperCase();
+      if(code)add(byCode,code,i);
+      add(byName,norm(r.name),i);
+      add(related,norm(String(r.name||'').split(/[（(]/)[0]),i);
     });
-    const values=reviewIds.map(i=>reviews[i].value).filter(v=>Number.isFinite(v)&&v>=1&&v<=5);
-    return {
-      reviewIds,
-      relatedReviewIds:reviewIds.length?[]:relatedReviewIds,
-      reviewScore:values.length?values.reduce((a,b)=>a+b,0)/values.length:null,
-      reviewCount:values.length,
-      reviewMixed:values.length>0&&Math.min(...values)<=2&&Math.max(...values)>=4,
+    return c=>{
+      const code=String(c.code||'').trim().toUpperCase(),name=norm(c.name),key=code+'|'+name;
+      if(cache.has(key))return cache.get(key);
+      const reviewIds=[...new Set([...(byCode.get(code)||[]),...(byName.get(name)||[])])].sort((a,b)=>a-b);
+      const values=reviewIds.map(i=>reviews[i].value).filter(v=>Number.isFinite(v)&&v>=1&&v<=5);
+      const score={
+        reviewIds,relatedReviewIds:reviewIds.length?[]:(related.get(name)||[]),
+        reviewScore:values.length?values.reduce((a,b)=>a+b,0)/values.length:null,
+        reviewCount:values.length,reviewMixed:values.some(x=>x<=2)&&values.some(x=>x>=4),
+      };
+      cache.set(key,score);
+      return score;
     };
   }
   function attachReviews(dataset,reviews){
     const list=Array.isArray(reviews)?reviews:(dataset.reviews||[]);
-    const courses=dataset.courses.map(c=>({...c,...scoreCourseReviews(c,list)}));
+    const score=indexReviews(list);
+    const courses=dataset.courses.map(c=>({...c,...score(c)}));
     return {
       ...dataset,
       meta:{
@@ -58,7 +67,7 @@
     return {format:FORMAT,version:VERSION,source:SOURCE,complete:true,scope,capturedAt,startedAt,pages,total:courses.length,courses};
   }
   function merge(payload,bundled){
-    const clean=validate(payload),oldByCode=new Map(bundled.courses.map(c=>[c.code,c])),reviews=bundled.reviews;
+    const clean=validate(payload),oldByCode=new Map(bundled.courses.map(c=>[c.code,c])),reviews=bundled.reviews,score=indexReviews(reviews);
     const courses=clean.courses.map(c=>{
       const old=oldByCode.get(c.code),fresh=c.detailFresh;
       const department=fresh?c.department:(old?.department||c.department||''),exam=fresh?c.exam:(old?.exam||c.exam||''),detailText=fresh?c.detailText:(old?.detailText||c.detailText||'');
@@ -68,7 +77,7 @@
         if(c.module===MODULES[2])coreGroups.push('艺术类');
         if([MODULES[0],MODULES[4]].includes(c.module))coreGroups.push('创新类');
       }
-      return {...c,department,exam,detailText,detailCapturedAt:fresh?clean.capturedAt:(old?.detailCapturedAt||bundled.meta.capturedAt),detailStatus:fresh?'本次同步':'历史参考，详情未刷新',coreGroups,entrepreneurship:c.module===MODULES[4]&&/创新|创业/.test(c.name),...scoreCourseReviews(c,reviews),remaining:c.full?0:c.enrolled===null?null:Math.max(0,c.capacity-c.enrolled),enrolledText:c.enrolled===null?(c.full?'人数已满':'人数未公开'):String(c.enrolled)};
+      return {...c,department,exam,detailText,detailCapturedAt:fresh?clean.capturedAt:(old?.detailCapturedAt||bundled.meta.capturedAt),detailStatus:fresh?'本次同步':'历史参考，详情未刷新',coreGroups,entrepreneurship:c.module===MODULES[4]&&/创新|创业/.test(c.name),...score(c),remaining:c.full?0:c.enrolled===null?null:Math.max(0,c.capacity-c.enrolled),enrolledText:c.enrolled===null?(c.full?'人数已满':'人数未公开'):String(c.enrolled)};
     });
     return {meta:{...bundled.meta,scope:clean.scope,capturedAt:clean.capturedAt,startedAt:clean.startedAt,source:SOURCE,pages:clean.pages,classes:courses.length,courses:new Set(courses.map(c=>c.code)).size,coreDetailCount:new Set(courses.filter(c=>c.type==='core'&&c.department).map(c=>c.code)).size,freshDetails:new Set(courses.filter(c=>c.detailFresh).map(c=>c.code)).size,reviewRows:reviews.length,matchedCourses:new Set(courses.filter(c=>c.reviewIds.length).map(c=>c.code)).size,missingRequired:[],snapshot:true,synced:true},courses,reviews};
   }

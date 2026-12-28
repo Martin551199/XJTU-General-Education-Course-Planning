@@ -1,4 +1,5 @@
 // Evaluated only in the official JWXT tab. Return a small projection, never the raw response.
+// eslint-disable-next-line @typescript-eslint/no-unused-expressions -- Playwright evaluates this file as a single function expression.
 async ({action, term}) => {
   if (location.origin !== "https://jwxt.xjtu.edu.cn" || !location.pathname.startsWith("/jwapp/"))
     throw Error("origin");
@@ -30,7 +31,10 @@ async ({action, term}) => {
   }])} : {XNXQDM: term};
   const fields = ["KCM","KCH","KXH","JXBMC","XF","XNXQDM","KCXZDM_DISPLAY","KCXZ",
     "KCLBDM_DISPLAY","XGXKLBDM_DISPLAY","XGXKLBDM",
-    ...(grades ? ["SFJG","SFYX"] : ["SKJS","JASMC","SKXQ","KSJC","JSJC","SKZC"])];
+    ...(grades ? ["SFJG","SFYX"] : [
+      "SKJS","JASMC","SKXQ","KSJC","JSJC","SKZC",
+      "SYXMMC","SFSY","SFXY","KCLX","KCLXDM_DISPLAY","SKFSDM_DISPLAY","SKFS"
+    ])];
   const result = [], pages = new Set();
   let expected;
   for (let pageNumber = 1; pageNumber <= 50; pageNumber++) {

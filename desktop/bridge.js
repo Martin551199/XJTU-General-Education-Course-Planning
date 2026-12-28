@@ -52,15 +52,27 @@ const actions = {
   pressure: c => P.pressure(c).label,
   generate(s) {
     const fixed = catalog.filter(c => s.retained.includes(c.id));
-    const fail = message => ({plans: [], message});
+    const fail = (message, extra = {}) => ({plans: [], message, ...extra});
     if (s.unresolved?.length) return fail('请到修读记录添加已选通识的教学班，或先更新课程库。待核对课程  ' + s.unresolved.join('、'));
-    if (fixed.some((c,i) => fixed.slice(i+1).some(v => P.same(c,v))))
-      return fail('在修课与其他记录重复，请核对手动录入和教务同步的课程。');
-    if (fixed.length !== s.retained.length) return fail('有在修教学班已不在课程库，请返回修读记录核对。');
-    if (fixed.some(c => c.timeUnknown)) return fail('在修课时间不完整，暂时无法核对冲突。');
-    if (fixed.some(c => P.busyConflict(c, new Set(s.busy)))) return fail('在修课程与忙时重叠，请返回第一步调整时间。');
-    if (fixed.length > 1 && P.conflict(...fixed)) return fail('两门在修课程时间冲突，请核对修读记录。');
-    if (fixed.length >= s.target) return fail('在修课程已达到本学期目标，无需新增志愿。');
+    const error = P.retainedError(fixed,s);
+    if (error) return fail(error, {reason:'invalid_retained'});
+    const fixedCore = fixed.filter(c => c.type === 'core').length;
+    const fixedElective = fixed.filter(c => c.type === 'elective').length;
+    const detail = [
+      fixedCore ? `核心 ${fixedCore} 门` : '',
+      fixedElective ? `选修 ${fixedElective} 门` : '',
+    ].filter(Boolean).join(' · ');
+    const fixedText = detail ? `${fixed.length} 门（${detail}）` : `${fixed.length} 门`;
+    if (fixed.length >= P.MAX_TARGET)
+      return fail(`当前在修 ${fixedText} 已达到每学期最多 ${P.MAX_TARGET} 门（${P.MAX_TERM_CORE} 核心 + ${P.MAX_TERM_ELECTIVE} 选修）的上限，无需新增志愿。`, {reason: 'target_reached'});
+    if (fixed.length >= s.target) {
+      const remCore = Math.max(0, P.MAX_TERM_CORE - fixedCore);
+      const remElective = Math.max(0, P.MAX_TERM_ELECTIVE - fixedElective);
+      const nextHint = fixed.length === P.MAX_TARGET - 1
+        ? (remCore === 0 && remElective > 0 ? '还可再排 1 门选修课。' : remElective === 0 && remCore > 0 ? '还可再排 1 门核心课。' : '还可再排 1 门通识课。')
+        : `如需继续增选，可将目标提高至最多 ${P.MAX_TARGET} 门（${P.MAX_TERM_CORE} 核心 + ${P.MAX_TERM_ELECTIVE} 选修）。`;
+      return fail(`当前在修 ${fixedText} 已达到本学期目标（${s.target} 门），无需新增志愿。${nextHint}`, {reason: 'target_reached'});
+    }
     return P.generate(s, catalog);
   },
   sync({raw, bundled, current, official}) {
@@ -94,6 +106,7 @@ const actions = {
     return {clean, next, received, missing, diff: S.diff(current.courses, next.courses)};
   }
 };
-function invoke(action, json) {
+// Python looks this function up by name on the QuickJS global object.
+globalThis.invoke = function invoke(action, json) {
   return JSON.stringify(actions[action](JSON.parse(json)));
-}
+};

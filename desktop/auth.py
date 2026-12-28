@@ -114,6 +114,7 @@ class CredentialStore:
         self.path = self.folder / "credentials.bin"
         self.session_path = self.folder / "session.bin"
         self.profile_dir = self.folder / "edge-profile"
+        self.clear_pending = self.folder / "clear-session.pending"
 
     def hint(self) -> str:
         try:
@@ -234,11 +235,21 @@ class CredentialStore:
         self.path.unlink(missing_ok=True)
 
     def clear_session(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.clear_pending.touch()
         self.session_path.unlink(missing_ok=True)
-        shutil.rmtree(self.profile_dir, ignore_errors=True)
+        if self.profile_dir.exists():
+            shutil.rmtree(self.profile_dir)
+        if self.session_path.exists() or self.profile_dir.exists():
+            raise OSError("浏览器登录态尚未清除")
+        self.clear_pending.unlink(missing_ok=True)
 
     def clear_all(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.clear_pending.touch()
         self.clear_credentials()
+        if self.path.exists():
+            raise OSError("登录账号尚未清除")
         self.clear_session()
 
 

@@ -2,6 +2,7 @@
 
 import os
 import queue
+import re
 import sys
 import threading
 from pathlib import Path
@@ -22,7 +23,7 @@ from desktop import pages
 from desktop.account import Account
 from desktop.guide import Guide
 from desktop.jwxt import Session
-from desktop.model import ROOT, Model
+from desktop.model import MAX_TARGET, ROOT, Model
 from desktop.personal import scope_badge
 from desktop.reviews import fetch_community_reviews
 from desktop.schedule import schedule
@@ -66,12 +67,12 @@ HINTS = [
     "点击或拖选课表格子，再点一次取消。留白的时段都可以排课。",
     "已修课计入毕业学分，在修课占用本学期的时间和名额。没有记录可直接继续。",
     "选择本学期总门数，确认培养方案和筛选条件，再生成志愿。",
-    "各套方案独立使用。挑选一套导出，再去学校系统核对并手动提交。",
+    "编号表示课程推荐顺序。选一套导出后，在学校系统核对各门课的教学班志愿。",
 ]
 TIPS = [
     "可在左下角登录并同步课表，也可以手动拖选忙时。",
     "确认入学年份。往年课程可手动录入，本学期已选的课请按教学班添加。",
-    "如果已选上 1 门，还想再选 1 门，请把本学期目标设为 2 门。",
+    "每学期最多 3 门通识（1 门核心 + 2 门选修）。已选上 2 门时，可将目标设为 3 门继续排课。",
     "切换推荐方向查看不同组合，点开课程看详细评价，不喜欢的课可直接排除重排。",
 ]
 
@@ -353,6 +354,8 @@ class Window(QMainWindow):
     def prompt_update(self, release, **dialog_kwargs):
         applied = open_update_dialog(self, release, **dialog_kwargs)
         if applied:
+            # The update dialog already asked before starting the installer.
+            self.failed = False
             if self.manual is not None:
                 self.manual.close()
             self.close()
@@ -404,6 +407,7 @@ class Window(QMainWindow):
             elif manual:
                 self.warn(payload)
             return
+        previous = self.model.review_revision
         try:
             added, total = self.model.apply_remote_reviews(payload)
         except Exception as exc:  # noqa: BLE001
@@ -412,16 +416,17 @@ class Window(QMainWindow):
             elif manual:
                 self.warn(exc)
             return
-        if added:
+        changed = self.model.review_revision != previous
+        if changed:
             self.result = None
-        msg = (
-            f"已从 GitHub 同步社区评价（新增 {added} 条，共 {total} 条）"
-            if added
-            else f"已从 GitHub 同步社区评价（共 {total} 条，暂无新增）"
-        )
+        msg = f"社区评价已同步，共 {total} 条"
+        if changed:
+            msg += f"（新增 {added} 条）" if added else "（内容有更新）"
         if callback:
             callback(True, msg)
-        if self.page == 7 or (added and self.page in (3, 4)):
+        if self.page == 7:
+            self.content.refresh_reviews(changed)
+        elif changed and self.page in (3, 4) and not self.pending:
             self.go(self.page)
 
     def open_review_form(self, prefill=None):
@@ -518,6 +523,12 @@ class Window(QMainWindow):
             self.go(self.page + 1)
         elif self.result and self.result["plans"]:
             pages.export(self)
+        elif (
+            self.result
+            and self.result.get("reason") == "target_reached"
+            and len(self.model.planning["retained"]) < MAX_TARGET
+        ):
+            self.go(2)
         else:
             self.go(0)
 
@@ -652,6 +663,21 @@ def main():
         QMessageBox.critical(None, "启动失败", str(exc))
         return
     win.show()
+    if getattr(sys, "frozen", False) and len(sys.argv) == 2:
+        match = re.fullmatch(r"--update-ready=([a-f0-9]{32})", sys.argv[1])
+        if match:
+            ready = path / "updates" / ("ready-" + match[1])
+
+            def confirm_startup():
+                if win.isVisible() and not win.failed:
+                    try:
+                        ready.touch(exist_ok=False)
+                    except OSError:
+                        win.warn(
+                            "无法确认更新成功，原程序备份将保留。请检查本机存储空间及权限。"
+                        )
+
+            QTimer.singleShot(250, confirm_startup)
     app.exec()
 
 

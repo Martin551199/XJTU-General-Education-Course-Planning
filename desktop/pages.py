@@ -1,5 +1,6 @@
 import re
 import unicodedata
+import urllib.parse
 from copy import deepcopy
 
 from PySide6.QtCore import Qt, QUrl
@@ -19,19 +20,30 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from . import forms
-from .model import ROOT, TYPES, generate, rating, stamp, write_file
+from .model import (
+    MAX_TARGET,
+    MAX_TERM_CORE,
+    MAX_TERM_ELECTIVE,
+    ROOT,
+    TYPES,
+    generate,
+    rating,
+    stamp,
+    write_file,
+)
 from .personal import term_full_label, term_label
 from .reviews import (
     RATING_OPTIONS,
     REVIEW_SUBMIT_ENDPOINT,
     TENCENT_DOC_URL,
     build_github_issue_url,
+    build_issue_body,
     format_review_date,
     format_tencent_form_text,
     make_review_entry,
     submit_to_endpoint,
 )
-from .schedule import Grid
+from .schedule import Grid, legend_row
 from .ui import (
     ACCENT,
     INK,
@@ -41,6 +53,7 @@ from .ui import (
     combo,
     dialog,
     fill,
+    icon,
     label,
     muted,
     row,
@@ -353,20 +366,75 @@ def _excluded_bar(win, target_page):
     return card
 
 
+def _term_quota_counts(win):
+    fixed = win.model.fixed
+    core = sum(1 for c in fixed if c.get("type") == "core")
+    elective = sum(1 for c in fixed if c.get("type") == "elective")
+    return (
+        len(win.model.planning["retained"]),
+        core,
+        elective,
+        max(0, MAX_TERM_CORE - core),
+        max(0, MAX_TERM_ELECTIVE - elective),
+    )
+
+
 def preferences(win):
     w, l = box(gap=15, pad=(0, 6, 0, 12), kind="paper")
     l.addWidget(label("本学期一共想上几门通识课？", 18, bold=True))
     tabs = QButtonGroup(w)
-    count = len(win.model.planning["retained"])
+    count, fixed_core, fixed_elective, rem_core, rem_elective = _term_quota_counts(win)
     info = muted("")
+    parts = [
+        p
+        for p in (
+            f"核心 {fixed_core} 门" if fixed_core else "",
+            f"选修 {fixed_elective} 门" if fixed_elective else "",
+        )
+        if p
+    ]
+    fixed_desc = f"{count} 门（{' · '.join(parts)}）" if parts else f"{count} 门"
+
+    def quota_hint(needed):
+        if rem_core == 0 and rem_elective == 0:
+            return "核心与选修名额均已满"
+        if rem_core == 0:
+            return f"仅限选修课，核心课已达本学期 {MAX_TERM_CORE} 门上限"
+        if rem_elective == 0:
+            return f"仅限核心课，选修课已达本学期 {MAX_TERM_ELECTIVE} 门上限"
+        if needed == 3:
+            return f"{MAX_TERM_CORE} 门核心课 + {MAX_TERM_ELECTIVE} 门选修课"
+        if needed == 2 and rem_elective == 1:
+            return "1 门核心课 + 1 门选修课"
+        if needed == 2:
+            return "1 门核心 + 1 门选修，或 2 门选修"
+        return "核心或选修均可"
+
+    def summary_text(n):
+        needed = max(0, n - count)
+        if not needed:
+            if count >= MAX_TARGET or (rem_core == 0 and rem_elective == 0):
+                return (
+                    f"本学期在修 {fixed_desc}，已达到每学期 {MAX_TARGET} 门通识课上限。"
+                )
+            if count == MAX_TARGET - 1:
+                extra = (
+                    "1 门选修课"
+                    if rem_core == 0
+                    else ("1 门核心课" if rem_elective == 0 else "1 门通识课")
+                )
+                return f"本学期在修 {fixed_desc}，还可安排 0 个新志愿。如需继续增选，可将目标设为 {MAX_TARGET} 门（还可再选 {extra}）。"
+            return f"本学期在修 {fixed_desc}，还可安排 0 个新志愿。如需继续增选，可将目标设为 {count + 1} 门或 {MAX_TARGET} 门。"
+        avail = min(needed, rem_core + rem_elective)
+        return f"本学期在修 {fixed_desc}，还可安排 {avail} 个新志愿（{quota_hint(avail)}）。"
 
     def select(n):
         win.s["target"] = n
-        info.setText(f"本学期在修 {count} 门，还可安排 {max(0, n - count)} 个新志愿。")
+        info.setText(summary_text(n))
         win.save()
 
     options = []
-    for n in (1, 2):
+    for n in range(1, MAX_TARGET + 1):
         b = button(f"{n} 门", lambda n=n: select(n), "tab")
         b.setMinimumHeight(50)
         b.setCheckable(True)
@@ -376,8 +444,11 @@ def preferences(win):
         options.append((b, 1))
     l.addWidget(row(*options))
     l.addWidget(info)
-    info.setText(
-        f"本学期在修 {count} 门，还可安排 {max(0, win.s['target'] - count)} 个新志愿。"
+    info.setText(summary_text(win.s["target"]))
+    l.addWidget(
+        muted(
+            f"通用上限为每学期 {MAX_TARGET} 门（最多 {MAX_TERM_CORE} 门核心课、{MAX_TERM_ELECTIVE} 门选修课）。钱学森学院学生请按学院规定核对。"
+        )
     )
     l.addWidget(box(kind="line")[0])
     l.addWidget(label("筛选条件", 17, bold=True))
@@ -465,8 +536,8 @@ def _review_snippet(win, c):
     substantive = [
         t for t in all_comments if not re.fullmatch(r"[蹲同求问？?！!、，,\s]+", t)
     ]
-    sample = (substantive or all_comments or [""])[0]
-    if sample:
+    if substantive:
+        sample = substantive[0]
         if len(sample) > 52:
             sample = sample[:51] + "…"
         return f"精选评价（共 {len(all_comments)} 条文字）：「{sample}」"
@@ -487,7 +558,13 @@ def plans(win):
 
         keep_tab = win.selected_plan
 
+        revision = win.model.review_revision
+
         def ready(value):
+            if revision != win.model.review_revision:
+                win.result = None
+                win.go(3)
+                return
             win.result = value
             win.selected_plan = keep_tab
             win.go(3)
@@ -503,6 +580,42 @@ def plans(win):
         l.addStretch()
         l.addWidget(label("暂无新增志愿", 20, bold=True))
         l.addWidget(label(result["message"], wrap=True))
+        fixed_count, _, _, rem_core, rem_elective = _term_quota_counts(win)
+        target_reached = result.get("reason") == "target_reached"
+        can_add_more = (
+            target_reached
+            and fixed_count < MAX_TARGET
+            and (rem_core + rem_elective) > 0
+        )
+        if can_add_more:
+
+            def bump_target(n):
+                win.s["target"] = n
+                win.save()
+                win.go(3)
+
+            one_label = f"再排 1 门（设为 {fixed_count + 1} 门）"
+            if fixed_count == MAX_TARGET - 1:
+                if rem_core == 0 and rem_elective > 0:
+                    one_label = f"再排 1 门选修（设为 {MAX_TARGET} 门）"
+                elif rem_elective == 0 and rem_core > 0:
+                    one_label = f"再排 1 门核心（设为 {MAX_TARGET} 门）"
+            raise_actions = [
+                button(
+                    one_label,
+                    lambda n=fixed_count + 1: bump_target(n),
+                    "primary",
+                )
+            ]
+            if fixed_count + 2 <= MAX_TARGET and (rem_core + rem_elective) >= 2:
+                raise_actions.append(
+                    button(
+                        f"再排 2 门（设为 {fixed_count + 2} 门）",
+                        lambda n=fixed_count + 2: bump_target(n),
+                    )
+                )
+            raise_actions.extend([button("调整选课偏好", lambda: win.go(2)), None])
+            l.addWidget(row(*raise_actions))
         l.addWidget(
             row(
                 button("检查修读记录", lambda: win.go(1)),
@@ -511,7 +624,8 @@ def plans(win):
             )
         )
         l.addStretch()
-        win.next.setText("重新安排时段  ")
+        win.next.setText("调整选课偏好  " if can_add_more else "重新安排时段  ")
+        win.next.setIcon(icon("next", "white"))
         return w
     win.selected_plan = max(0, min(win.selected_plan, len(result["plans"]) - 1))
     tabs = QButtonGroup(w)
@@ -524,9 +638,9 @@ def plans(win):
     l.addWidget(row(*buttons))
     l.addWidget(
         muted(
-            f"{result['eligible']} 个可选教学班   ·   {result['combinations']} 个可行组合   ·   "
+            f"{result['eligible']} 个可选教学班   ·   {result['combinations']:,} 个可行组合   ·   "
             + (
-                "当前只能安排一门新课"
+                f"当前只能安排 {len(result['plans'][0]['courses'])} 门新课"
                 if result["fallback"]
                 else "点击课程名可看详细评价，不想要某门课可一键排除重排"
             )
@@ -605,7 +719,20 @@ def plans(win):
 
 def preview(win):
     d, l = dialog(win, "本套课表预览", 930, 650)
-    l.addWidget(muted("跨周合并显示，具体周次以上课安排为准。"))
+    grid = Grid(
+        win.s,
+        win.model.fixed,
+        win.plan["courses"],
+        school=win.model.academic.current,
+    )
+    l.addWidget(
+        row(
+            label("跨周合并显示，具体周次以上课安排为准。", 13, MUTE),
+            None,
+            legend_row(grid, include_preview=True),
+            gap=10,
+        )
+    )
     for i, c in enumerate(win.plan["courses"]):
         l.addWidget(
             label(
@@ -613,20 +740,13 @@ def preview(win):
                 wrap=True,
             )
         )
-    l.addWidget(
-        Grid(
-            win.s,
-            win.model.fixed,
-            win.plan["courses"],
-            school=win.model.academic.current,
-        ),
-        1,
-    )
+    l.addWidget(grid, 1)
     l.addWidget(row(None, button("关闭", d.accept)))
     d.exec()
 
 
 def export(win):
+    revision = win.model.review_revision
     path, _ = QFileDialog.getSaveFileName(
         win,
         "保存志愿方案",
@@ -634,6 +754,9 @@ def export(win):
         "文本文件 (*.txt)",
     )
     if path:
+        if revision != win.model.review_revision or not win.result:
+            win.warn("社区评价已更新，请确认新生成的志愿后重新导出。")
+            return
         try:
             write_file(path, win.model.export(win.plan))
             win.stop_tutorial()
@@ -1172,6 +1295,27 @@ def _pick_course_for_review(win):
     return chosen
 
 
+def open_review_issue(parent, entry):
+    url = build_github_issue_url(entry)
+    if "body" not in dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query)):
+        if (
+            QMessageBox.question(
+                parent,
+                "评价较长",
+                "链接无法容纳全文。要复制完整评价并打开 GitHub 吗？请将剪贴板内容粘贴到正文后提交。",
+            )
+            != QMessageBox.Yes
+        ):
+            return False
+        QApplication.clipboard().setText(build_issue_body(entry))
+    if not QDesktopServices.openUrl(QUrl(url)):
+        QMessageBox.warning(
+            parent, "打开失败", "请检查默认浏览器设置。评价仍保存在本机。"
+        )
+        return False
+    return True
+
+
 def _show_cloud_share_dialog(win, entry, *, relay_error=""):
     d, l = dialog(win, "评价已保存到本机 · 同步至云端", 620, 380)
     intro = f"《{entry['name']}》（{entry['rating']}）已立即保存到本机，并同步体现在当前课程评分与评价总表中。"
@@ -1187,15 +1331,12 @@ def _show_cloud_share_dialog(win, entry, *, relay_error=""):
     )
     ghl.addWidget(
         muted(
-            "将打开已填好规范内容的 GitHub Issue 页面，登录后点击「Submit new issue」，GitHub Actions 会在约 1 分钟内自动合入仓库，所有同学下次打开软件自动同步。"
+            "将打开公开的 GitHub Issue 页面。请核对正文并提交。首次提交通过校验后收录，之后的修改需由维护者重新审核。"
         )
     )
     gh_btn = button(
-        "打开预填的 GitHub 提交页",
-        lambda: (
-            QDesktopServices.openUrl(QUrl(build_github_issue_url(entry))),
-            d.accept(),
-        ),
+        "打开 GitHub 提交页",
+        lambda: open_review_issue(d, entry) and d.accept(),
         "primary",
         "external",
     )
@@ -1548,7 +1689,11 @@ def reviews_page(win):
         entry = current_entry_or_warn()
         if entry is None:
             return
-        win.model.add_local_review(entry)
+        try:
+            win.model.add_local_review(entry)
+        except OSError:
+            win.warn("本机保存失败，评价未提交。请检查目录权限和磁盘空间后重试。")
+            return
         win.result = None
 
         if REVIEW_SUBMIT_ENDPOINT:
@@ -1556,9 +1701,9 @@ def reviews_page(win):
             def after_relay(result):
                 issue_num = result.get("issueNumber")
                 msg = (
-                    f"《{entry['name']}》（{entry['rating']}）已提交至 GitHub 仓库"
+                    f"《{entry['name']}》（{entry['rating']}）已提交到 GitHub Issue"
                     + (f"（#{issue_num}）" if issue_num else "")
-                    + "，约 1 分钟后自动合入全员评价库；本机已立即生效。"
+                    + "。本机已保存，公共评价库将在校验通过后收录。"
                 )
                 QMessageBox.information(win, "提交成功", msg)
                 win.review_tab = 0
@@ -1591,7 +1736,9 @@ def reviews_page(win):
         if REVIEW_SUBMIT_ENDPOINT
         else "确认后本机立即生效，并可一键提交到 GitHub 自动入库或复制填入腾讯文档。"
     )
-    fl.addWidget(
+    submit_panel, submit_layout = box(gap=6)
+    submit_layout.addWidget(scroll(form_body), 1)
+    submit_layout.addWidget(
         row(
             (muted(mode_text), 1),
             button("清空", clear_form, "dismiss"),
@@ -1634,24 +1781,28 @@ def reviews_page(win):
     )
     fl.addWidget(td_box)
 
+    pending_tiles = {}
     # Pending local submissions
     if win.model.local_reviews:
-        fl.addWidget(box(kind="line")[0])
-        fl.addWidget(
-            label(
-                f"本机已保存的待同步评价（{len(win.model.local_reviews)} 条）",
-                15,
-                bold=True,
-            )
+        pending_heading = label(
+            f"本机已保存的待同步评价（{len(win.model.local_reviews)} 条）",
+            15,
+            bold=True,
         )
+        fl.addWidget(pending_heading)
         for item in reversed(win.model.local_reviews):
             tile, til = box(gap=4, pad=10, kind="quiet")
 
+            pending_tiles[item["id"]] = tile
+
             def remove_local(rid=item["id"]):
-                win.model.remove_local_review(rid)
+                try:
+                    win.model.remove_local_review(rid)
+                except OSError:
+                    win.warn("未能移除本机评价，请检查目录权限后重试。")
+                    return
                 win.result = None
-                win.review_tab = 1
-                win.go(7)
+                refresh_reviews(True)
 
             til.addWidget(
                 row(
@@ -1666,9 +1817,7 @@ def reviews_page(win):
                     ),
                     button(
                         "去 GitHub 提交",
-                        lambda it=item: QDesktopServices.openUrl(
-                            QUrl(build_github_issue_url(it))
-                        ),
+                        lambda it=item: open_review_issue(win, it),
                         "link",
                     ),
                     button(
@@ -1685,7 +1834,30 @@ def reviews_page(win):
             fl.addWidget(tile)
 
     fl.addStretch()
-    stack.addWidget(scroll(form_body))
+    stack.addWidget(submit_panel)
+
+    def refresh_reviews(changed):
+        nonlocal counts
+        counts = win.model.review_counts()
+        sync_label.setText(
+            f"共 {counts['total']} 条（原表 {counts['table']} · 社区 {counts['community']} · 本机 {counts['local']}）  {win.model.reviews_synced_at}"
+        )
+        if not changed:
+            return
+        for course in win.model.courses:
+            by_code[course["code"].upper()] = course
+            by_name[norm(course["name"])] = course
+        previous_scroll = tbl.verticalScrollBar().value()
+        refresh_table()
+        tbl.verticalScrollBar().setValue(previous_scroll)
+        if pending_tiles:
+            ids = {item["id"] for item in win.model.local_reviews}
+            pending_heading.setVisible(bool(ids))
+            pending_heading.setText(f"本机已保存的待同步评价（{len(ids)} 条）")
+            for rid, tile in pending_tiles.items():
+                tile.setVisible(rid in ids)
+
+    w.refresh_reviews = refresh_reviews
 
     def switch_tab(index):
         win.review_tab = index

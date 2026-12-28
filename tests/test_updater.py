@@ -2,13 +2,16 @@
 
 import hashlib
 import json
+import random
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import zipfile
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -29,11 +32,14 @@ from desktop.updater import (
     ReleaseInfo,
     UpdateCancelled,
     UpdateDialog,
+    build_download_candidates,
     download_release_asset,
     extract_portable_zip,
     fetch_latest_release,
+    format_network_error,
     is_allowed_github_url,
     is_newer,
+    is_valid_sha256,
     parse_release,
     prepare_apply_script,
 )
@@ -50,15 +56,15 @@ def make_portable_zip(path: Path, *, nested=True, exe_bytes=b"NEW_EXE", inner="n
 
 class UpdaterLogicTests(unittest.TestCase):
     def test_version_comparison_and_url_allowlist(self):
-        self.assertEqual(APP_VERSION, "2.2.0")
-        self.assertFalse(is_newer("v2.2.0", "2.2.0"))
-        self.assertFalse(is_newer("2.1.9", "2.2.0"))
-        self.assertFalse(is_newer("v2.2.0-beta.1", "2.2.0"))
-        self.assertTrue(is_newer("v2.2.1", "2.2.0"))
-        self.assertTrue(is_newer("2.3.0", "2.2.0"))
+        self.assertEqual(APP_VERSION, "2.2.3")
+        self.assertFalse(is_newer("v2.2.1", "2.2.1"))
+        self.assertFalse(is_newer("2.2.0", "2.2.1"))
+        self.assertFalse(is_newer("v2.2.1-beta.1", "2.2.1"))
+        self.assertTrue(is_newer("v2.2.2", "2.2.1"))
+        self.assertTrue(is_newer("2.3.0", "2.2.1"))
         self.assertTrue(is_newer("v2.10.0", "2.3.0"))
-        self.assertTrue(is_newer("v2.3.0-rc.1", "2.2.0"))
-        self.assertFalse(is_newer("invalid-tag", "2.2.0"))
+        self.assertTrue(is_newer("v2.3.0-rc.1", "2.2.1"))
+        self.assertFalse(is_newer("invalid-tag", "2.2.1"))
 
         self.assertTrue(
             is_allowed_github_url("https://api.github.com/repos/a/b/releases/latest")
@@ -309,6 +315,359 @@ class UpdaterLogicTests(unittest.TestCase):
             self.assertEqual((install_dir / EXE_NAME).read_bytes(), b"NEW_EXE_220")
             self.assertTrue((install_dir / INTERNAL_DIR / "runtime.txt").is_file())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows installer")
+    def test_update_after_moving_original_files(self):
+        # Run only against disposable files. A mock launch never runs an EXE.
+        for fault in ("copy", "restart", "restore", "ready", "busy"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                install, stage = root / "install", root / "updates" / "stage"
+                for folder, label in ((install, "old"), (stage, "new")):
+                    (folder / INTERNAL_DIR).mkdir(parents=True)
+                    (folder / EXE_NAME).write_text(label, encoding="ascii")
+                    (folder / INTERNAL_DIR / "marker").write_text(
+                        label, encoding="ascii"
+                    )
+                script, plan = prepare_apply_script(
+                    root / "updates",
+                    install,
+                    stage,
+                    pid=123 if fault == "busy" else 0,
+                    relaunch=True,
+                    silent_on_error=True,
+                )
+                result = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(Path(__file__).with_name("update_fixture.ps1")),
+                        "-Fault",
+                        fault,
+                        "-Directory",
+                        str(root),
+                    ],
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(
+                    result.returncode, 0 if fault == "ready" else 1, result.stderr
+                )
+                self.assertTrue(script.is_file())
+                self.assertFalse(plan.exists())
+                log = (root / "updates/last-update.log").read_text(encoding="utf-8-sig")
+                self.assertIn(
+                    {
+                        "copy": "Simulated partial copy",
+                        "restart": "Simulated launch failure",
+                        "ready": "Replacement verified.",
+                        "busy": "Application did not exit in time",
+                        "restore": "Rollback incomplete",
+                    }[fault],
+                    log,
+                )
+                if fault == "restore":
+                    backup = next(install.glob("_update_backup_*"))
+                    self.assertEqual((backup / EXE_NAME).read_text(), "old")
+                    self.assertIn(
+                        "Rollback incomplete",
+                        (root / "updates/last-update.log").read_text(
+                            encoding="utf-8-sig"
+                        ),
+                    )
+                else:
+                    expected = "new" if fault == "ready" else "old"
+                    self.assertEqual((install / EXE_NAME).read_text(), expected)
+                    self.assertEqual(
+                        (install / INTERNAL_DIR / "marker").read_text(), expected
+                    )
+                if fault == "ready":
+                    self.assertFalse(list(install.glob("_update_backup_*")))
+
+    def test_archive_limits_and_existing_stage(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            z = root / "sample.zip"
+            make_portable_zip(z)
+            for key in ["MAX_MEMBERS", "MAX_EXPANDED_BYTES"]:
+                with (
+                    patch("desktop.updater." + key, 1),
+                    self.assertRaisesRegex(ValueError, "超出限制"),
+                ):
+                    extract_portable_zip(z, root / "stage")
+            with self.assertRaises(FileExistsError):
+                extract_portable_zip(z, root)
+            self.assertTrue(z.exists())
+
+    def test_mirror_candidates_security_gate_and_error_formatting(self):
+        valid_sha = "a" * 64
+        url = f"https://github.com/Martin551199/XJTU-General-Education-Course-Planning/releases/download/v2.2.0/{ASSET_NAME}"
+        rel_with_sha = ReleaseInfo(
+            tag="v2.2.0",
+            version="2.2.0",
+            title="v2.2.0",
+            notes="",
+            html_url="https://github.com/Martin551199/XJTU-General-Education-Course-Planning/releases/tag/v2.2.0",
+            published_at="",
+            asset_name=ASSET_NAME,
+            download_url=url,
+            size=1024,
+            sha256=valid_sha,
+        )
+        rel_no_sha = ReleaseInfo(**{**rel_with_sha.__dict__, "sha256": ""})
+        self.assertTrue(is_valid_sha256(valid_sha))
+        self.assertFalse(is_valid_sha256("not-a-sha"))
+
+        # Security gate: without valid SHA-256, third-party mirrors must NEVER be used.
+        for mode in ("auto", "mirror", "direct"):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                build_download_candidates(rel_no_sha, mode=mode)
+
+        # Direct mode always uses only GitHub official URL.
+        direct_cands = build_download_candidates(rel_with_sha, mode="direct")
+        self.assertEqual(len(direct_cands), 1)
+        self.assertEqual(direct_cands[0][1], url)
+
+        # Auto mode prefers mirrors when no proxy, and official first when proxy exists.
+        mirror_first = build_download_candidates(
+            rel_with_sha, mode="auto", prefer_mirrors=True
+        )
+        self.assertTrue(mirror_first[0][2])
+        self.assertFalse(mirror_first[-1][2])
+        direct_first = build_download_candidates(
+            rel_with_sha, mode="auto", prefer_mirrors=False
+        )
+        self.assertFalse(direct_first[0][2])
+        self.assertTrue(direct_first[1][2])
+
+        # Friendly Chinese error formatting for Windows socket errors.
+        err_10060 = urllib.error.URLError(
+            TimeoutError(
+                "[WinError 10060] 由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。"
+            )
+        )
+        self.assertIn("连接超时", format_network_error(err_10060))
+        err_10061 = urllib.error.URLError(OSError("[WinError 10061] actively refused"))
+        self.assertIn("代理", format_network_error(err_10061))
+        err_dns = urllib.error.URLError(OSError("[Errno 11001] getaddrinfo failed"))
+        self.assertIn("域名解析", format_network_error(err_dns))
+
+    def test_mirror_fallback_fake_200_tampered_zip_and_range_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            good_zip = tmp_path / "good.zip"
+            # Deterministic incompressible payload ensures ZIP exceeds CHUNK_SIZE.
+            payload = random.Random(42).randbytes(150_000)
+            digest = make_portable_zip(
+                good_zip,
+                nested=True,
+                exe_bytes=payload,
+                inner="ok-runtime",
+            )
+            good_bytes = good_zip.read_bytes()
+            # Same-size, valid PK\x03\x04 header, single flipped byte -> only SHA-256 catches it.
+            tampered_bytes = bytearray(good_bytes)
+            tampered_bytes[-10] ^= 0xFF
+            tampered_bytes = bytes(tampered_bytes)
+            range_hits = {"flaky_calls": 0, "got_range": False}
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path.startswith("/html-mirror/"):
+                        body = b"<html><body>Rate limited mirror page</body></html>"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path.startswith("/nonzip-mirror/"):
+                        body = b"NOT_A_ZIP_BINARY" + b"0" * (len(good_bytes) - 16)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path.startswith("/tampered-mirror/"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(tampered_bytes)))
+                        self.end_headers()
+                        self.wfile.write(tampered_bytes)
+                    elif self.path.startswith("/flaky-resume/"):
+                        range_hits["flaky_calls"] += 1
+                        rng = self.headers.get("Range", "")
+                        split = len(good_bytes) // 2
+                        if rng.startswith("bytes="):
+                            start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                            part = good_bytes[start:]
+                            range_hits["got_range"] = True
+                            self.send_response(206)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header(
+                                "Content-Range",
+                                f"bytes {start}-{len(good_bytes) - 1}/{len(good_bytes)}",
+                            )
+                            self.send_header("Content-Length", str(len(part)))
+                            self.end_headers()
+                            self.wfile.write(part)
+                        else:
+                            # Claim full length but drop connection halfway through.
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(good_bytes)))
+                            self.end_headers()
+                            self.wfile.write(good_bytes[:split])
+                            self.wfile.flush()
+                    elif self.path == "/direct-503":
+                        self.send_response(503)
+                        self.end_headers()
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            base = f"http://127.0.0.1:{server.server_port}"
+            release = ReleaseInfo(
+                tag="v2.2.1",
+                version="2.2.1",
+                title="v2.2.1",
+                notes="",
+                html_url="https://github.com/Martin551199/XJTU-General-Education-Course-Planning/releases/tag/v2.2.1",
+                published_at="",
+                asset_name=ASSET_NAME,
+                download_url=f"{base}/direct-503",
+                size=len(good_bytes),
+                sha256=digest,
+            )
+            statuses: list[str] = []
+            dest = tmp_path / "resumed.zip"
+            download_release_asset(
+                release,
+                dest,
+                on_status=statuses.append,
+                allow_any_host=True,
+                mode="mirror",
+                mirrors=[
+                    ("坏镜像-HTML", f"{base}/html-mirror"),
+                    ("坏镜像-非ZIP", f"{base}/nonzip-mirror"),
+                    ("坏镜像-篡改包", f"{base}/tampered-mirror"),
+                    ("可续传镜像", f"{base}/flaky-resume"),
+                ],
+                min_speed_bytes=0,
+            )
+            self.assertTrue(dest.is_file())
+            self.assertEqual(dest.read_bytes(), good_bytes)
+            self.assertTrue(range_hits["got_range"])
+            self.assertGreaterEqual(range_hits["flaky_calls"], 2)
+            self.assertTrue(any("断点续传" in s for s in statuses))
+            self.assertTrue(any("SHA-256" in s for s in statuses))
+            self.assertTrue(any("切换" in s for s in statuses))
+
+    def test_slow_source_switches_to_fast_fallback_and_web_403_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            good_zip = tmp_path / "fast.zip"
+            payload = random.Random(99).randbytes(160_000)
+            digest = make_portable_zip(
+                good_zip,
+                nested=True,
+                exe_bytes=payload,
+            )
+            good_bytes = good_zip.read_bytes()
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path == "/api-403":
+                        self.send_response(403)
+                        self.end_headers()
+                    elif self.path == "/web-latest":
+                        body = json.dumps({"tag_name": "v2.3.1"}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    elif self.path.startswith("/slow.zip/"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(good_bytes)))
+                        self.end_headers()
+                        pos = 0
+                        try:
+                            while pos < len(good_bytes):
+                                self.wfile.write(good_bytes[pos : pos + 8192])
+                                self.wfile.flush()
+                                pos += 8192
+                                time.sleep(0.03)
+                        except OSError:
+                            pass
+                    elif self.path == "/fast.zip":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(len(good_bytes)))
+                        self.end_headers()
+                        self.wfile.write(good_bytes)
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            base = f"http://127.0.0.1:{server.server_port}"
+            web_rel = fetch_latest_release(
+                f"{base}/api-403",
+                allow_any_host=True,
+                web_fallback_url=f"{base}/web-latest",
+            )
+            self.assertEqual(web_rel.version, "2.3.1")
+            self.assertEqual(web_rel.download_url, "")
+
+            release = ReleaseInfo(
+                tag="v2.3.1",
+                version="2.3.1",
+                title="v2.3.1",
+                notes="",
+                html_url="https://github.com/Martin551199/XJTU-General-Education-Course-Planning/releases/tag/v2.3.1",
+                published_at="",
+                asset_name=ASSET_NAME,
+                download_url=f"{base}/fast.zip",
+                size=len(good_bytes),
+                sha256=digest,
+            )
+            statuses: list[str] = []
+            dest = tmp_path / "switched.zip"
+            download_release_asset(
+                release,
+                dest,
+                on_status=statuses.append,
+                allow_any_host=True,
+                mode="mirror",
+                mirrors=[("慢速镜像", f"{base}/slow.zip")],
+                min_speed_bytes=512 * 1024,
+                slow_grace_seconds=0.18,
+            )
+            self.assertEqual(dest.read_bytes(), good_bytes)
+            self.assertTrue(any("速度过慢" in s for s in statuses))
+
 
 class UpdaterGuiTests(unittest.TestCase):
     @classmethod
@@ -419,10 +778,13 @@ class UpdaterGuiTests(unittest.TestCase):
         (install_dir / EXE_NAME).write_bytes(b"OLD")
 
         launched = []
+        sample = Path(self.tmp.name) / "sample.zip"
+        digest = make_portable_zip(sample, nested=True, exe_bytes=b"NEW_EXE")
+        release = replace(release, size=sample.stat().st_size, sha256=digest)
 
         def fake_download(rel, dest, *, on_progress=None, cancel_event=None):
             dest.parent.mkdir(parents=True, exist_ok=True)
-            make_portable_zip(dest, nested=True, exe_bytes=b"NEW_EXE")
+            dest.write_bytes(sample.read_bytes())
             if on_progress:
                 size = dest.stat().st_size
                 on_progress(size, size)
@@ -456,6 +818,84 @@ class UpdaterGuiTests(unittest.TestCase):
         self.assertEqual(Path(plan_data["installDir"]), install_dir.resolve())
         self.assertTrue((Path(plan_data["payloadDir"]) / EXE_NAME).is_file())
 
+    def test_late_cancel_esc_and_close_never_launch(self):
+        root = Path(self.tmp.name)
+        sample = root / "demo.zip"
+        sha = make_portable_zip(sample)
+        release = replace(
+            self._sample_release(), size=sample.stat().st_size, sha256=sha
+        )
+
+        def download(rel, dest, **kwargs):
+            dest.write_bytes(sample.read_bytes())
+
+        for action in ("cancel", "esc", "close"):
+            with self.subTest(action=action):
+                started, finish = threading.Event(), threading.Event()
+                launched = []
+
+                def extract(path, stage, started=started, finish=finish):
+                    started.set()
+                    finish.wait(3)
+                    return stage
+
+                dlg = UpdateDialog(
+                    self.win,
+                    release,
+                    install_dir=root,
+                    downloader=download,
+                    extractor=extract,
+                    launcher=lambda *args, out=launched: out.append(args),
+                )
+                dlg.setAttribute(Qt.WA_DontShowOnScreen)
+                dlg.show()
+                dlg.start_download()
+                self.assertTrue(started.wait(2))
+                if action == "cancel":
+                    dlg.later_btn.click()
+                elif action == "esc":
+                    QTest.keyClick(dlg, Qt.Key_Escape)
+                else:
+                    dlg.close()
+                self.assertTrue(dlg._cancel.is_set())
+                finish.set()
+                for _ in range(80):
+                    if not dlg._downloading:
+                        break
+                    QTest.qWait(20)
+                self.assertFalse(dlg._downloading)
+                self.assertFalse(launched)
+                dlg.close()
+
+    def test_on_disk_digest_and_ready_cancel(self):
+        root = Path(self.tmp.name)
+        launched = []
+        release = replace(self._sample_release(), size=3, sha256="a" * 64)
+
+        def download(rel, dest, **kwargs):
+            dest.write_bytes(b"abc")
+
+        dlg = UpdateDialog(
+            self.win,
+            release,
+            install_dir=root,
+            downloader=download,
+            launcher=lambda *args: launched.append(args),
+        )
+        with patch.object(dlg, "_show_error_dialog") as err:
+            dlg.start_download()
+            for _ in range(80):
+                if err.called:
+                    break
+                QTest.qWait(20)
+            self.assertIn("SHA-256", err.call_args.args[0])
+        dlg._downloading = True
+        dlg._events.put(("ready", root, root))
+        dlg.cancel_or_close()
+        dlg._poll()
+        self.assertFalse(launched)
+        dlg.close()
+
     def test_source_mode_hides_auto_apply_and_guide_button_exists(self):
         release = self._sample_release("2.2.0")
         dlg = UpdateDialog(self.win, release, install_dir=None)
@@ -481,3 +921,69 @@ class UpdaterGuiTests(unittest.TestCase):
         reloaded = Model(self.tmp.name)
         self.assertFalse(reloaded.warnings)
         self.assertEqual(reloaded.state["skippedVersion"], "")
+
+    def test_update_dialog_progress_style_source_selector_and_wrapped_error(self):
+        install_dir = Path(self.tmp.name) / "app_dir_ui"
+        (install_dir / INTERNAL_DIR).mkdir(parents=True)
+        (install_dir / EXE_NAME).write_bytes(b"OLD")
+
+        rel_with_sha = ReleaseInfo(
+            **{**self._sample_release("2.3.0").__dict__, "sha256": "b" * 64}
+        )
+        seen_modes = []
+
+        def fake_download(
+            rel,
+            dest,
+            *,
+            on_progress=None,
+            on_status=None,
+            cancel_event=None,
+            mode="auto",
+        ):
+            seen_modes.append(mode)
+            if on_status:
+                on_status("正在连接 GitHub 官方源…")
+            raise ValueError(
+                "已自动尝试 6 条下载线路均失败（加速镜像 1：连接超时；GitHub 官方源：连接超时）"
+            )
+
+        with patch.object(UpdateDialog, "_show_error_dialog") as err_box:
+            dlg = UpdateDialog(
+                self.win,
+                rel_with_sha,
+                install_dir=install_dir,
+                downloader=fake_download,
+            )
+            dlg.setAttribute(Qt.WA_DontShowOnScreen)
+            dlg.show()
+            self.app.processEvents()
+
+            self.assertFalse(dlg.progress.isTextVisible())
+            self.assertTrue(dlg.status_label.wordWrap())
+            self.assertTrue(dlg.source_row.isVisible())
+            dlg.source_mode.setCurrentIndex(2)  # 仅 GitHub 官方源
+            self.assertEqual(dlg.selected_mode(), "direct")
+
+            dlg.update_btn.click()
+            limit = time.monotonic() + 5
+            while not err_box.called and time.monotonic() < limit:
+                QTest.qWait(30)
+            self.app.processEvents()
+
+            self.assertEqual(seen_modes, ["direct"])
+            err_box.assert_called_once()
+            self.assertIn("已自动尝试 6 条下载线路", dlg.status_label.text())
+            self.assertTrue(dlg.source_mode.isEnabled())
+            dlg.close()
+
+        # Without SHA-256, mirror selector stays hidden and mode falls back to direct.
+        rel_no_sha = self._sample_release("2.3.0")
+        dlg2 = UpdateDialog(self.win, rel_no_sha, install_dir=install_dir)
+        dlg2.setAttribute(Qt.WA_DontShowOnScreen)
+        dlg2.show()
+        self.app.processEvents()
+        self.assertFalse(dlg2.can_auto_apply)
+        self.assertFalse(dlg2.source_row.isVisible())
+        self.assertEqual(dlg2.selected_mode(), "direct")
+        dlg2.close()

@@ -127,10 +127,16 @@ class Session:
         self.auth = auth
         self.events = queue.Queue()
         self.thread = None
+        self._closing = []
         self.online = False
         self.visible = False
 
     def _ensure_worker(self):
+        self._closing = [t for t in self._closing if t.is_alive()]
+        if self.auth and self.auth.clear_pending.exists():
+            raise OSError("上次清除尚未完成，请到账号管理中重试清除。")
+        if self._closing:
+            raise OSError("上一个登录窗口正在退出，请稍后重试。")
         if not self.thread or not self.thread.is_alive():
             self.online = False
             self.visible = False
@@ -159,19 +165,30 @@ class Session:
             self.stopped.set()
             self.tasks.put(None)
             self.thread = None
-            if wait and thread.is_alive():
-                thread.join(timeout=4)
+            self._closing.append(thread)
+        if wait:
+            for retiring in self._closing:
+                retiring.join(timeout=4)
+        self._closing = [t for t in self._closing if t.is_alive()]
         self.events = queue.Queue()
         self.online = False
         self.visible = False
 
-    def clear_auth(self):
-        self.close(wait=True)
+    def clear_auth(self, *, session_only=False):
         if self.auth:
-            self.auth.clear_all()
+            self.auth.folder.mkdir(parents=True, exist_ok=True)
+            self.auth.clear_pending.touch()
+        self.close(wait=True)
+        if self._closing:
+            raise OSError("独立浏览器尚未完全退出")
+        if self.auth:
+            if session_only:
+                self.auth.clear_session()
+            else:
+                self.auth.clear_all()
 
     def _save_cookies(self, context):
-        if self.auth is None or context is None:
+        if self.auth is None or context is None or self.auth.clear_pending.exists():
             return
         with suppress(BrowserError, OSError, ValueError):
             self.auth.save_cookies(context.cookies(list(COOKIE_URLS)))

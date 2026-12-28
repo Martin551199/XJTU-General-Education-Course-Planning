@@ -13,9 +13,13 @@ import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+if __package__:
+    from .review_fields import RATING_VALUES, parse_rating
+else:
+    from review_fields import RATING_VALUES, parse_rating
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TARGET = ROOT / "public/data/community-reviews.json"
-RATING_VALUES = {"强推": 5, "推荐": 4, "一般": 3, "避雷": 2, "强避雷": 1}
 CODE_RE = re.compile(r"^[A-Z]+\d+$")
 COL_REF_RE = re.compile(r"^([A-Za-z]+)")
 LEADING_NUM_RE = re.compile(r"^\s*\d+\s*[.、)）:：-]\s*")
@@ -258,7 +262,7 @@ def import_file(
             ("推荐等级", "评分", "等级"),
             contains=("推荐等级", "评分", "推荐度", "等级"),
         )
-        rating = next((k for k in RATING_VALUES if k in rating_raw), "")
+        rating = parse_rating(rating_raw)
         comment = _pick(
             row,
             ("详细评价", "评价内容", "评价", "考核方式与体验"),

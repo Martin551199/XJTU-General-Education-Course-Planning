@@ -13,5 +13,6 @@
    npx wrangler secret put GITHUB_TOKEN
    npx wrangler deploy
    ```
-3. 记下输出的 Worker 地址（例如 `https://xjtu-course-reviews-relay.<你的子域>.workers.dev`），填入 `desktop/reviews.py` 的 `REVIEW_SUBMIT_ENDPOINT`（或打包前设环境变量 `XJTU_REVIEW_ENDPOINT`）后重新打包即可启用一键直交。
-4. 建议在 Cloudflare 控制台为该 Worker 补一条免费 WAF Rate Limiting 规则（例如单 IP 每 10 分钟最多 5 次 POST）防灌水。
+3. 记下输出的 Worker 地址（例如 `https://xjtu-course-reviews-relay.<你的子域>.workers.dev`），填入 `desktop/reviews.py` 的 `REVIEW_SUBMIT_ENDPOINT`后重新打包，或在运行客户端时设置 `XJTU_REVIEW_ENDPOINT`。只使用自己信任的 HTTPS 中转地址。
+4. 仓库的 wrangler.toml 已配置 REVIEW_LIMITER。同一 Cloudflare 节点对每个来源 IP 每分钟允许 5 次请求。部署前确认 namespace_id 在账号内独立。没有绑定时中转拒绝提交。该限流按节点生效，并非严格的全局计数。可按需在 WAF 补充更长时段规则。
+5. 请求正文上限为 16 KiB。成功响应表示 GitHub Issue 已创建。通过校验后才会收录到公共数据文件，编辑已收录内容需仓库所有者添加 review-approved 标签重新审核。

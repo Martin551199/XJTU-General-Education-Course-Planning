@@ -1,20 +1,258 @@
-from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QButtonGroup, QToolTip, QWidget
 
+from .personal import norm
 from .ui import MUTE, box, button, label, row
 
 DAYS = "一二三四五六日"
+
+# (background, text, left accent bar)
+COURSE_STYLES = {
+    "general": ("#cfe4f7", "#0c3a63", "#1565a8"),
+    "required": ("#d5d5d5", "#141414", "#3d3d3d"),
+    "other": ("#e5e5e5", "#383838", "#8e8e8e"),
+}
+# (background, text, left accent bar, fine diagonal hatch color)
+PARTIAL_COURSE_STYLES = {
+    "general": ("#e6f2fc", "#154975", "#5a96cb", "#b8d5ef"),
+    "required": ("#e7e7e7", "#262626", "#6b6b6b", "#c0c0c0"),
+    "other": ("#efefef", "#444444", "#a8a8a8", "#cfcfcf"),
+}
+_CATEGORY_PRIORITY = {"general": 0, "required": 1, "other": 2}
+_LAB_LOCATION_TOKENS = ("实验室", "实验中心", "实验楼", "实验机房")
+
+
+def is_lab_session(session):
+    if session.get("lab") or session.get("detail"):
+        return True
+    location = str(session.get("location") or "")
+    return any(token in location for token in _LAB_LOCATION_TOKENS)
+
+
+def session_display_name(course, session):
+    base = str(course["name"]).strip()
+    if is_lab_session(session) and "实验" not in base:
+        return f"{base}实验"
+    return base
+
+
+def course_category(course, *, default_general=False, default_required=False):
+    if default_general or course.get("type") in ("core", "elective", "unknown"):
+        return "general"
+    nature = str(course.get("nature") or "")
+    if "通识" in nature:
+        return "general"
+    if "必修" in nature:
+        return "required"
+    if default_required and not nature.strip():
+        return "required"
+    return "other"
+
+
+def course_tag(course, *, is_fixed=False, is_lab=False):
+    kind = course.get("type") or ""
+    nature = str(course.get("nature") or "").strip()
+    if is_fixed:
+        if kind == "core":
+            tag = "在修通识 · 核心"
+        elif kind == "elective":
+            tag = "在修通识 · 选修"
+        else:
+            tag = "在修通识"
+    elif kind == "core":
+        tag = "通识核心 · 必修" if "必修" in nature else "通识核心"
+    elif kind == "elective":
+        tag = "通识选修 · 必修" if "必修" in nature else "通识选修"
+    elif kind == "unknown" or "通识" in nature:
+        tag = "通识 · 必修" if "必修" in nature else "通识"
+    elif "必修" in nature:
+        tag = "必修"
+    else:
+        tag = nature or "课表"
+    if is_lab and "实验" not in tag:
+        return "实验" if tag == "课表" else f"{tag} · 实验"
+    return tag
+
+
+def _weeks_text(values):
+    spans = []
+    for v in values:
+        if spans and spans[-1][1] + 1 == v:
+            spans[-1][1] = v
+        else:
+            spans.append([v, v])
+    return "、".join(str(a) if a == b else f"{a}–{b}" for a, b in spans)
 
 
 def timetable(courses):
     result = {}
     for course in courses:
         for session in course["sessions"]:
+            display = session_display_name(course, session)
             for week in session["weeks"]:
                 for period in range(session["start"], session["end"] + 1):
-                    result[f"{week}-{session['day']}-{period}"] = course["name"]
+                    result[f"{week}-{session['day']}-{period}"] = display
     return result
+
+
+def _slot_entries(
+    courses, *, default_general=False, is_fixed=False, default_required=False
+):
+    result = {}
+    for course in courses:
+        category = course_category(
+            course,
+            default_general=default_general,
+            default_required=default_required,
+        )
+        for session in course["sessions"]:
+            lab = is_lab_session(session)
+            entry = (
+                session_display_name(course, session),
+                category,
+                course_tag(course, is_fixed=is_fixed, is_lab=lab),
+            )
+            for week in session["weeks"]:
+                for period in range(session["start"], session["end"] + 1):
+                    items = result.setdefault(f"{week}-{session['day']}-{period}", [])
+                    if entry not in items:
+                        items.append(entry)
+    return result
+
+
+def _wrap_two_lines(fm, text, max_w):
+    if fm.horizontalAdvance(text) <= max_w:
+        return [text]
+    if len(text) <= 1:
+        return [fm.elidedText(text, Qt.ElideRight, max_w)]
+    if fm.horizontalAdvance(text) <= max_w * 2:
+        best = None
+        for i in range(1, len(text)):
+            left, right = text[:i].rstrip(), text[i:].lstrip()
+            if not left or not right:
+                continue
+            lw, rw = fm.horizontalAdvance(left), fm.horizontalAdvance(right)
+            if lw <= max_w and rw <= max_w:
+                score = abs(lw - rw)
+                if (
+                    text[i - 1].isascii()
+                    and text[i - 1].isalnum()
+                    and text[i].isascii()
+                    and text[i].isalnum()
+                ):
+                    score += 18
+                if text[i - 1] in " ·.-/()（）:：" or text[i] in "(（":
+                    score -= 10
+                if best is None or score < best[0]:
+                    best = (score, left, right)
+        if best is not None:
+            return [best[1], best[2]]
+    cut = 1
+    while cut < len(text) and fm.horizontalAdvance(text[: cut + 1]) <= max_w:
+        cut += 1
+    left = text[:cut].rstrip() or text[:cut]
+    right = fm.elidedText(text[cut:].lstrip(), Qt.ElideRight, max_w)
+    return [left, right] if right else [left]
+
+
+def _fit_course_lines(names, rect):
+    max_w = max(8, int(rect.width()))
+    max_h = rect.height()
+
+    def make_font(size, bold=False):
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(size)
+        font.setBold(bold)
+        return font
+
+    if len(names) == 1:
+        name = names[0]
+        for size in (12, 11) if max_h >= 27 else (11,):
+            font = make_font(size)
+            fm = QFontMetrics(font)
+            if fm.horizontalAdvance(name) <= max_w:
+                return font, [name]
+        if max_h >= 29:
+            size = 11 if max_h >= 34 else 10
+            font = make_font(size)
+            return font, _wrap_two_lines(QFontMetrics(font), name, max_w)
+        font = make_font(11 if max_h >= 21 else 10)
+        return font, [QFontMetrics(font).elidedText(name, Qt.ElideRight, max_w)]
+
+    if max_h >= 29:
+        size = 11 if max_h >= 34 else 10
+        font = make_font(size)
+        fm = QFontMetrics(font)
+        second = names[1] if len(names) == 2 else f"{names[1]} +{len(names) - 2}"
+        return font, [
+            fm.elidedText(names[0], Qt.ElideRight, max_w),
+            fm.elidedText(second, Qt.ElideRight, max_w),
+        ]
+    font = make_font(10)
+    fm = QFontMetrics(font)
+    suffix = f" +{len(names) - 1}"
+    avail = max(8, max_w - fm.horizontalAdvance(suffix))
+    return font, [fm.elidedText(names[0], Qt.ElideRight, avail) + suffix]
+
+
+class Swatch(QWidget):
+    def __init__(self, bg, bar=None, stripes=None):
+        super().__init__()
+        self.bg, self.bar, self.stripes = bg, bar, stripes
+        self.setFixedSize(14, 12)
+
+    def paintEvent(self, _):
+        painter = QPainter(self)
+        rect = QRectF(0, 0, self.width(), self.height())
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(self.bg))
+        painter.drawRect(rect)
+        if self.bar:
+            painter.setBrush(QColor(self.bar))
+            painter.drawRect(QRectF(0, 0, 3, self.height()))
+        if self.stripes:
+            painter.save()
+            painter.setClipRect(rect)
+            painter.setPen(QPen(QColor(self.stripes), 2))
+            for x in range(0, self.width() + self.height(), 6):
+                painter.drawLine(x, 0, x - self.height(), self.height())
+            painter.restore()
+        painter.end()
+
+
+def legend_item(text, bg, bar=None, stripes=None, color="#333333"):
+    return row(Swatch(bg, bar, stripes), label(text, 13, color), gap=5)
+
+
+def legend_widgets(grid, *, include_preview=False):
+    items = []
+    if include_preview:
+        items.append(legend_item("志愿", "#171717", color="#151515"))
+    items.append(legend_item("忙时", "#f9dfdd", color="#ae1b12"))
+    if not include_preview:
+        items.append(
+            legend_item("部分周", "#f9dfdd", stripes="#f0bdb9", color="#ae1b12")
+        )
+    if grid.school:
+        if "required" in grid.categories or not grid.categories:
+            bg, _, bar = COURSE_STYLES["required"]
+            required_label = "必修" if grid.has_explicit_nature else "必修 / 课表"
+            items.append(legend_item(required_label, bg, bar, color="#191919"))
+        if "general" in grid.categories or not include_preview:
+            bg, _, bar = COURSE_STYLES["general"]
+            items.append(legend_item("通识", bg, bar, color="#0c3a63"))
+        if "other" in grid.categories:
+            bg, _, bar = COURSE_STYLES["other"]
+            items.append(legend_item("其他", bg, bar, color="#555555"))
+    elif grid.fixed or not include_preview:
+        bg, _, bar = COURSE_STYLES["general"]
+        items.append(legend_item("在修通识", bg, bar, color="#0c3a63"))
+    return items
+
+
+def legend_row(grid, *, include_preview=False):
+    return row(*legend_widgets(grid, include_preview=include_preview), gap=11)
 
 
 class Grid(QWidget):
@@ -24,11 +262,30 @@ class Grid(QWidget):
         super().__init__()
         self.state = state
         self.busy = set(state["busy"])
-        self.school = timetable(
+        school_courses = (
             state.get("school", {}).get("current", []) if school is None else school
         )
+        self.school = timetable(school_courses)
         self.fixed = timetable(fixed)
         self.preview = None if preview is None else [timetable([c]) for c in preview]
+        self.has_explicit_nature = any(
+            str(c.get("nature") or "").strip() for c in school_courses
+        )
+        self._school_entries = _slot_entries(
+            school_courses, default_required=not self.has_explicit_nature
+        )
+        self._fixed_entries = _slot_entries(fixed, default_general=True, is_fixed=True)
+        self._preview_entries = (
+            None
+            if preview is None
+            else [_slot_entries([c], default_general=True) for c in preview]
+        )
+        self.categories = {
+            cat
+            for mapping in (self._school_entries, self._fixed_entries)
+            for entries in mapping.values()
+            for _, cat, _ in entries
+        }
         self.weeks = set(range(1, 17))
         self.history = []
         self.cursor_cell = (1, 1)
@@ -52,6 +309,127 @@ class Grid(QWidget):
 
     def keys(self, d, p):
         return {f"{w}-{d}-{p}" for w in self.weeks}
+
+    def _collect(self, mapping, day, period):
+        collected = {}
+        for week in sorted(self.weeks):
+            for name, category, tag in mapping.get(f"{week}-{day}-{period}", ()):
+                key = norm(name) or name
+                item = collected.get(key)
+                if item is None:
+                    collected[key] = [name, category, tag, [week]]
+                else:
+                    if _CATEGORY_PRIORITY[category] < _CATEGORY_PRIORITY[item[1]]:
+                        item[1] = category
+                    if week not in item[3]:
+                        item[3].append(week)
+        return [tuple(v) for v in collected.values()]
+
+    def _merged_courses(self, day, period):
+        merged = {}
+        for source in (self._fixed_entries, self._school_entries):
+            for name, category, tag, weeks in self._collect(source, day, period):
+                key = norm(name) or name
+                item = merged.get(key)
+                if item is None:
+                    merged[key] = [name, category, tag, list(weeks)]
+                else:
+                    if _CATEGORY_PRIORITY[category] < _CATEGORY_PRIORITY[item[1]]:
+                        item[1] = category
+                    item[3] = sorted(set(item[3]) | set(weeks))
+        return sorted((tuple(v) for v in merged.values()), key=lambda item: item[3][0])
+
+    def cell_state(self, day, period):
+        keys = self.keys(day, period)
+        busy = keys & self.busy
+        fixed_keys = keys & self.fixed.keys()
+        picks = [
+            str(i + 1) for i, c in enumerate(self.preview or []) if keys & c.keys()
+        ]
+        bg, fg, bar = ("#f3f3f3" if day < 6 else "#eaeaea"), MUTE, None
+        partial = False
+        if picks:
+            return {
+                "kind": "preview",
+                "bg": "#171717",
+                "fg": "white",
+                "bar": None,
+                "stripe": None,
+                "label": "志愿" + "/".join(picks),
+                "names": [],
+                "partial": False,
+            }
+        if fixed_keys and (busy & fixed_keys):
+            return {
+                "kind": "conflict",
+                "bg": "#b51c13",
+                "fg": "#ffffff",
+                "bar": None,
+                "stripe": None,
+                "label": "请核对",
+                "names": [],
+                "partial": False,
+            }
+        courses = self._merged_courses(day, period)
+        if courses:
+            category = min(
+                (item[1] for item in courses), key=lambda c: _CATEGORY_PRIORITY[c]
+            )
+            covered = {w for item in courses for w in item[3]}
+            partial = len(covered) < len(self.weeks)
+            if partial:
+                bg, fg, bar, stripe = PARTIAL_COURSE_STYLES[category]
+            else:
+                bg, fg, bar = COURSE_STYLES[category]
+                stripe = None
+            return {
+                "kind": category,
+                "bg": bg,
+                "fg": fg,
+                "bar": bar,
+                "stripe": stripe,
+                "label": "",
+                "names": [item[0] for item in courses],
+                "partial": partial,
+            }
+        if busy:
+            partial = len(busy) < len(keys)
+            return {
+                "kind": "busy",
+                "bg": "#f9dfdd",
+                "fg": "#ae1b12",
+                "bar": None,
+                "stripe": "#f0bdb9" if partial else None,
+                "label": "部分" if partial else "忙",
+                "names": [],
+                "partial": partial,
+            }
+        return {
+            "kind": "empty",
+            "bg": bg,
+            "fg": fg,
+            "bar": bar,
+            "stripe": None,
+            "label": "",
+            "names": [],
+            "partial": False,
+        }
+
+    def tooltip_text(self, day, period):
+        keys = self.keys(day, period)
+        lines = [f"周{DAYS[day - 1]} · 第 {period} 节"]
+        for i, entries in enumerate(self._preview_entries or (), 1):
+            for name, _, tag, weeks in self._collect(entries, day, period):
+                lines.append(f"志愿 {i} · {name}（{tag} · {_weeks_text(weeks)} 周）")
+        for name, _, tag, weeks in self._merged_courses(day, period):
+            lines.append(f"{name}（{tag} · {_weeks_text(weeks)} 周）")
+        busy_weeks = sorted(int(k.split("-")[0]) for k in self.busy & keys)
+        if busy_weeks:
+            conflict = (
+                "（与在修课冲突）" if self.busy & keys & self.fixed.keys() else ""
+            )
+            lines.append(f"忙时周次  {_weeks_text(busy_weeks)} 周{conflict}")
+        return "\n".join(lines)
 
     def locate(self, pos):
         for d in range(1, 8):
@@ -92,43 +470,54 @@ class Grid(QWidget):
                 r = self.cell(d, p)
                 if d == 1:
                     text(QRectF(32, r.top(), 42, r.height()), str(p))
-                keys = self.keys(d, p)
-                busy = keys & self.busy
-                fixed = bool(keys & self.fixed.keys())
-                picks = [
-                    str(i + 1)
-                    for i, c in enumerate(self.preview or [])
-                    if keys & c.keys()
-                ]
-                bg, fg, title = ("#f3f3f3" if d < 6 else "#eaeaea"), MUTE, ""
-                partial = False
-                if picks:
-                    bg, fg, title = "#171717", "white", "志愿" + "/".join(picks)
-                elif fixed:
-                    bg, fg, title = "#cfcfcf", "#151515", "在修"
-                    if busy:
-                        bg, fg, title = "#b51c13", "#ffffff", "请核对"
-                elif keys & self.school.keys():
-                    bg, fg, title = "#dedede", "#151515", "课表"
-                elif busy:
-                    partial = len(busy) < len(keys)
-                    bg, fg, title = "#f9dfdd", "#ae1b12", "部分" if partial else "忙"
+                info = self.cell_state(d, p)
                 focused = (d, p) == self.hover or (
                     self.hasFocus() and (d, p) == self.cursor_cell
                 )
-                painter.setPen(QPen(QColor("#d52318"), 1.6) if focused else Qt.NoPen)
-                painter.setBrush(QColor(bg))
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(info["bg"]))
                 painter.drawRect(r)
-                if partial:
+                if info["bar"]:
+                    painter.setBrush(QColor(info["bar"]))
+                    painter.drawRect(QRectF(r.left(), r.top(), 3, r.height()))
+                if info["stripe"]:
                     painter.save()
-                    painter.setClipRect(r.adjusted(3, 2, -3, -2))
-                    painter.setPen(QPen(QColor("#f0bdb9"), 3))
-                    for x in range(int(r.left()), int(r.right() + r.height()), 10):
+                    if info["kind"] == "busy":
+                        painter.setClipRect(r.adjusted(3, 2, -3, -2))
+                        painter.setPen(QPen(QColor(info["stripe"]), 3))
+                        step = 10
+                    else:
+                        painter.setClipRect(
+                            r.adjusted(3 if info["bar"] else 1, 1, -1, -1)
+                        )
+                        painter.setPen(QPen(QColor(info["stripe"]), 1.2))
+                        step = 7
+                    for x in range(
+                        int(r.left()), int(r.right() + r.height()) + step, step
+                    ):
                         painter.drawLine(
-                            x, int(r.top()), x - int(r.height()), int(r.bottom())
+                            QPointF(x, r.top()),
+                            QPointF(x - r.height(), r.bottom()),
                         )
                     painter.restore()
-                text(r, title, fg, True, 12)
+                if info["names"]:
+                    inner = r.adjusted(5 if info["bar"] else 3, 1, -3, -1)
+                    font, lines = _fit_course_lines(info["names"], inner)
+                    painter.setPen(QColor(info["fg"]))
+                    painter.setFont(font)
+                    painter.drawText(inner, Qt.AlignCenter, "\n".join(lines))
+                elif info["label"]:
+                    text(
+                        r,
+                        info["label"],
+                        info["fg"],
+                        True,
+                        12 if r.height() >= 22 else 11,
+                    )
+                if focused:
+                    painter.setPen(QPen(QColor("#d52318"), 1.6))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawRect(r)
         painter.end()
 
     def start(self, cell):
@@ -182,23 +571,7 @@ class Grid(QWidget):
         if cell and self.anchor:
             self.drag(cell)
         elif cell:
-            keys = self.keys(*cell)
-            courses = {
-                c[k]
-                for c in [self.fixed, self.school, *(self.preview or [])]
-                for k in keys
-                if k in c
-            }
-            weeks = sorted(int(k.split("-")[0]) for k in self.busy & keys)
-            self.setToolTip(
-                "\n".join(
-                    [
-                        f"周{DAYS[cell[0] - 1]} · 第 {cell[1]} 节",
-                        *courses,
-                        "忙时周次  " + ", ".join(map(str, weeks)) if weeks else "",
-                    ]
-                )
-            )
+            self.setToolTip(self.tooltip_text(*cell))
 
     def leaveEvent(self, _):
         self.hover = None
@@ -241,40 +614,44 @@ def schedule(win):
         row(
             *choices,
             None,
-            label("■  忙时", 13, "#ae1b12"),
-            label("◩  部分周", 13, "#ae1b12"),
-            label("■  在修 / 课表" if grid.school else "■  在修", 13, "#191919"),
+            legend_row(grid),
             gap=7,
         )
     )
+    week_group = QButtonGroup(w)
+    week_group.setExclusive(True)
     weeks = []
+    selected_week = [1]
 
-    def toggle(i):
-        if i in grid.weeks:
-            if len(grid.weeks) == 1:
-                weeks[i - 1].setChecked(True)
-                return
-            grid.weeks.remove(i)
-        else:
-            grid.weeks.add(i)
+    def pick_week(i):
+        selected_week[0] = i
+        grid.weeks = {i}
         grid.update()
         status()
 
     for i in range(1, 17):
-        b = button(str(i), lambda i=i: toggle(i), "tab")
+        b = button(str(i), kind="tab")
         b.setStyleSheet("padding:5px 2px;")
         b.setCheckable(True)
+        week_group.addButton(b, i)
         weeks.append(b)
+    week_group.idClicked.connect(pick_week)
     custom = row(*weeks, gap=4)
     custom.hide()
     l.addWidget(custom)
 
     def select(i):
         custom.setVisible(i == 3)
-        if i != 3:
+        if i == 3:
+            target = selected_week[0]
+            weeks[target - 1].setChecked(True)
+            grid.weeks = {target}
+        else:
             grid.weeks = set([range(1, 17), range(1, 9), range(9, 17)][i])
-        for n, b in enumerate(weeks, 1):
-            b.setChecked(n in grid.weeks)
+            if i == 2 and selected_week[0] < 9:
+                selected_week[0] = 9
+            elif i == 1 and selected_week[0] > 8:
+                selected_week[0] = 1
         grid.update()
         status()
 
@@ -289,8 +666,13 @@ def schedule(win):
         cells = sum(
             bool(grid.keys(d, p) & grid.busy) for d in range(1, 8) for p in range(1, 13)
         )
+        scope_text = (
+            f"第 {next(iter(grid.weeks))} 周"
+            if len(grid.weeks) == 1
+            else f"已选 {len(grid.weeks)} 周"
+        )
         count.setText(
-            f"已选 {len(grid.weeks)} 周    ·    {cells} 个忙时格"
+            f"{scope_text}    ·    {cells} 个忙时格"
             + ("    ·    与在修课有冲突" if grid.busy & grid.fixed.keys() else "")
             + (
                 "    ·    旧学期教务课表未应用，请更新个人信息"

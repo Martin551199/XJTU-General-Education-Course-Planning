@@ -26,6 +26,9 @@ SNAPSHOT_URL = (
     "https://xjtu-general-course-planner.martin090519.chatgpt.site/api/sync/latest"
 )
 LIMIT = 16 * 1024 * 1024
+MAX_TARGET = 3
+MAX_TERM_CORE = 1
+MAX_TERM_ELECTIVE = 2
 TYPES = {"core": "核心课", "elective": "选修课", "external": "外部创新创业课"}
 _CORE_GROUPS = ("经管类", "艺术类", "创新类")
 _CODE_RE = re.compile(r"^[A-Z]+\d+$")
@@ -211,6 +214,7 @@ class Model:
             self.community_reviews_path, PUBLIC / "data/community-reviews.json"
         )
         self.local_reviews = load_local_reviews(self.local_reviews_path)
+        self.review_revision = 0
         self.reviews_synced_at = ""
         self.archive = {}
         self.known_courses = []
@@ -291,13 +295,15 @@ class Model:
                 out[k] = s[k]
         if s.get("curriculum") is not None:
             out["curriculum"] = self.engine("validate", s["curriculum"])
+        if 1 <= out["target"] <= 6:
+            out["target"] = min(out["target"], MAX_TARGET)
         if (
-            out["target"] not in (1, 2)
+            not 1 <= out["target"] <= MAX_TARGET
             or out["step"] not in range(4)
             or not 2000 <= out["cohort"] <= 2035
         ):
             raise ValueError("选课设置无效")
-        if len(out["retained"]) > 2 or not all(
+        if len(out["retained"]) > MAX_TARGET or not all(
             isinstance(k, str) for k in out["retained"] + out["busy"]
         ):
             raise ValueError("课表记录无效")
@@ -340,7 +346,7 @@ class Model:
         academic = Academic(data, self.courses, self.term, self.known_courses)
         updated = {**self.state, "school": data}
         count = len(academic.planning(updated, self.by_id)["retained"])
-        updated["target"] = max(updated["target"], min(count, 2))
+        updated["target"] = max(updated["target"], min(count, MAX_TARGET))
         write_file(self.profile, dump(updated))
         self.state.update(updated)
         self.academic = academic
@@ -356,8 +362,13 @@ class Model:
             self.local_reviews,
         )
         if remaining_local != self.local_reviews:
+            try:
+                self._save_local_reviews(remaining_local)
+            except OSError:
+                self.warnings.append(
+                    "本地待同步评价清单未能更新，请检查目录权限和磁盘空间。"
+                )
             self.local_reviews = remaining_local
-            self._save_local_reviews()
         enriched = self.engine(
             "attachReviews", {"data": data, "reviews": merged_reviews}
         )
@@ -373,50 +384,53 @@ class Model:
             self.state["school"], self.courses, self.term, self.known_courses
         )
 
-    def _save_local_reviews(self):
-        try:
-            write_file(
-                self.local_reviews_path,
-                dump({"version": 1, "reviews": self.local_reviews}),
-            )
-        except OSError:
-            pass
+        self.review_revision += 1
+
+    def _save_local_reviews(self, items):
+        write_file(self.local_reviews_path, dump({"version": 1, "reviews": items}))
 
     def rebuild_reviews(self):
         self.install(self.data)
 
     def apply_remote_reviews(self, payload):
         parsed = parse_community_payload(payload)
-        old_ids = {r["id"] for r in self.community_cache.get("reviews", [])}
-        new_ids = {r["id"] for r in parsed["reviews"]}
-        self.community_cache = {
-            "version": 1,
-            "updatedAt": parsed["updatedAt"],
-            "reviews": parsed["reviews"],
-        }
-        self.reviews_synced_at = datetime.now().strftime("%Y-%m-%d %H:%M")
-        try:
-            write_file(self.community_reviews_path, dump(self.community_cache))
-        except OSError:
-            pass
-        self.rebuild_reviews()
-        return len(new_ids - old_ids), len(parsed["reviews"])
+        previous = self.community_cache
+        old = {r["id"]: r for r in previous["reviews"]}
+        new = {r["id"]: r for r in parsed["reviews"]}
+        synced = datetime.now().strftime("%Y-%m-%d %H:%M")
+        if not parsed["updatedAt"]:
+            raise ValueError("远端评价缺少发布时间，已保留当前数据。")
+        if previous.get("updatedAt"):
+            before = datetime.fromisoformat(previous["updatedAt"]).astimezone()
+            after = datetime.fromisoformat(parsed["updatedAt"]).astimezone()
+            if after < before:
+                raise ValueError("远端评价比本地缓存旧，已保留当前数据。")
+        # A newer publication may contain the same reviews. Persist the timestamp
+        # so a stale mirror cannot undo it after the next restart.
+        if old != new or previous.get("updatedAt") != parsed["updatedAt"]:
+            write_file(self.community_reviews_path, dump(parsed))
+            self.community_cache = parsed
+        if old != new:
+            self.rebuild_reviews()
+        self.reviews_synced_at = synced
+        return len(new.keys() - old.keys()), len(new)
 
     def add_local_review(self, entry):
-        self.local_reviews = [
-            r for r in self.local_reviews if r.get("id") != entry.get("id")
-        ] + [entry]
-        self._save_local_reviews()
+        items = [r for r in self.local_reviews if r.get("id") != entry.get("id")] + [
+            entry
+        ]
+        self._save_local_reviews(items)
+        self.local_reviews = items
         self.rebuild_reviews()
 
     def remove_local_review(self, review_id):
-        before = len(self.local_reviews)
-        self.local_reviews = [r for r in self.local_reviews if r.get("id") != review_id]
-        if len(self.local_reviews) != before:
-            self._save_local_reviews()
-            self.rebuild_reviews()
-            return True
-        return False
+        items = [r for r in self.local_reviews if r.get("id") != review_id]
+        if len(items) == len(self.local_reviews):
+            return False
+        self._save_local_reviews(items)
+        self.local_reviews = items
+        self.rebuild_reviews()
+        return True
 
     def review_counts(self):
         reviews = self.data.get("reviews", [])
@@ -509,10 +523,19 @@ class Model:
         ):
             raise ValueError("这门课已在已修或在修记录中，同一课程只能记一次。")
         if retained:
-            if len(self.planning["retained"]) >= 2:
-                raise ValueError("本学期最多保留两门通识课。")
+            if len(self.planning["retained"]) >= MAX_TARGET:
+                raise ValueError(
+                    f"本学期最多保留 {MAX_TARGET} 门通识课（{MAX_TERM_CORE} 核心 + {MAX_TERM_ELECTIVE} 选修）。"
+                )
+            limit = MAX_TERM_CORE if course["type"] == "core" else MAX_TERM_ELECTIVE
+            if sum(c["type"] == course["type"] for c in self.fixed) >= limit:
+                raise ValueError(
+                    f"本学期{TYPES[course['type']]}已达 {limit} 门上限，请先核对在修记录。"
+                )
             s["retained"].append(course["id"])
-            s["target"] = max(s["target"], len(self.planning["retained"]))
+            s["target"] = max(
+                s["target"], min(len(self.planning["retained"]), MAX_TARGET)
+            )
         else:
             s["completed"].append(
                 {
@@ -564,7 +587,8 @@ class Model:
         lines.extend(
             [
                 "",
-                "仅提交一套方案。第二志愿有落选风险，余量不代表录取概率。",
+                "以上顺序为不同课程的规划优先级。学校系统中的教学班志愿请按选课通知填写。",
+                "余量不代表录取概率。钱学森学院学生请按学院规定核对选课上限。",
                 "请在学校系统核对课程时间与余量并手动提交。",
             ]
         )

@@ -32,8 +32,13 @@ def weeks_text(values):
 def details(c):
     result = []
     for s in c["sessions"]:
+        extra = (
+            f"  {s['detail']}"
+            if s.get("detail")
+            else ("  实验" if s.get("lab") else "")
+        )
         result.append(
-            f"{weeks_text(s['weeks'])} 周  周{DAYS[s['day'] - 1]} {s['start']}–{s['end']} 节  {s['location']}"
+            f"{weeks_text(s['weeks'])} 周  周{DAYS[s['day'] - 1]} {s['start']}–{s['end']} 节  {s['location']}{extra}"
         )
     return "\n".join(result) or "时间待确认"
 
@@ -274,14 +279,29 @@ class Account(QDialog):
         l.addWidget(
             muted(
                 "账号密码与独立浏览器登录态仅保存在当前 Windows 用户目录，不写入个人档案、不随仓库或导出的方案上传。"
-                "若学校要求验证码或二次验证，仍会弹出官方窗口由你手动完成。"
+                "保存时会清除旧的独立浏览器登录态，下一次同步将重新登录。"
             )
         )
 
         def save_creds():
             try:
+                if auth.clear_pending.exists():
+                    raise OSError("上次清除尚未完成，请先重试清除。")
+                if not user_edit.text().strip() or not pwd_edit.text():
+                    raise ValueError("请输入完整的账号和密码。")
+                if max(len(user_edit.text().strip()), len(pwd_edit.text())) > 200:
+                    raise ValueError("账号或密码长度超出限制。")
+                self.session.clear_auth(session_only=True)
                 auth.save(user_edit.text(), pwd_edit.text())
             except (ValueError, OSError) as exc:
+                if auth.clear_pending.exists():
+                    clear_btn.setEnabled(True)
+                    QMessageBox.warning(
+                        d,
+                        "清除未完成",
+                        "请关闭独立 Edge 窗口后重试清除。新账号尚未保存。",
+                    )
+                    return
                 QMessageBox.warning(d, "保存失败", str(exc))
                 return
             d.accept()
@@ -298,12 +318,29 @@ class Account(QDialog):
                 )
                 == QMessageBox.Yes
             ):
-                self.session.clear_auth()
+                try:
+                    self.session.clear_auth()
+                except OSError:
+                    clear_btn.setEnabled(True)
+                    QMessageBox.warning(
+                        d,
+                        "清除未完成",
+                        "请关闭独立 Edge 窗口，检查目录权限后重试。清除完成前已暂停同步。",
+                    )
+                    return
                 d.accept()
                 self.render("已清除本机登录账号和浏览器登录态。")
 
         clear_btn = button("清除账号与登录态", clear_creds, "remove")
-        clear_btn.setEnabled(bool(hint or has_session))
+        clear_btn.setEnabled(
+            bool(
+                hint
+                or has_session
+                or auth.clear_pending.exists()
+                or auth.path.exists()
+                or auth.profile_dir.exists()
+            )
+        )
         l.addWidget(
             row(
                 clear_btn,
@@ -322,7 +359,11 @@ class Account(QDialog):
             if self.session.online or auth.has_session() or auth.has_credentials()
             else "正在连接交大教务系统，请在学校窗口完成验证…"
         )
-        self.session.refresh(self.win.s["cohort"], self.win.model.term)
+        try:
+            self.session.refresh(self.win.s["cohort"], self.win.model.term)
+        except OSError as exc:
+            self.busy(False)
+            self.render(str(exc))
 
     def poll(self):
         while True:
