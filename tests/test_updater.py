@@ -56,7 +56,7 @@ def make_portable_zip(path: Path, *, nested=True, exe_bytes=b"NEW_EXE", inner="n
 
 class UpdaterLogicTests(unittest.TestCase):
     def test_version_comparison_and_url_allowlist(self):
-        self.assertEqual(APP_VERSION, "2.2.3")
+        self.assertEqual(APP_VERSION, "2.2.4")
         self.assertFalse(is_newer("v2.2.1", "2.2.1"))
         self.assertFalse(is_newer("2.2.0", "2.2.1"))
         self.assertFalse(is_newer("v2.2.1-beta.1", "2.2.1"))

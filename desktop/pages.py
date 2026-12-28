@@ -686,8 +686,22 @@ def plans(win):
                 )
             )
             f.addWidget(
+                row(
+                    row(
+                        label("通识课类别", 13, MUTE),
+                        label(f"基础通识类{TYPES[c['type']]}", bold=True),
+                    ),
+                    row(
+                        label("课程板块", 13, MUTE),
+                        label(c["module"] or "待确认", bold=True),
+                    ),
+                    None,
+                    gap=26,
+                )
+            )
+            f.addWidget(
                 label(
-                    f"{c['id']}   {c['teachers']}   ·   {c['credits']} 学分   ·   {TYPES[c['type']]}   ·   余 {c['remaining']} / {c['capacity']}   ·   评价 {rating(c)}",
+                    f"{c['id']}  {c['teachers']}  ·  {c['credits']} 学分  ·  余 {c['remaining']} / {c['capacity']}  ·  评价 {rating(c)}",
                     wrap=True,
                 )
             )
@@ -1141,8 +1155,33 @@ def curriculum(win):
     return scroll(w)
 
 
+def _progress_row(title, current, target, unit="学分", *, module=False):
+    if target:
+        text = f"{current} / {target} {unit}"
+    else:
+        text = f"已修 {current} {unit}" if module else f"{current} {unit}"
+    value = label(text, 14, ACCENT if target and current < target else INK, True)
+    value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    value.setMinimumWidth(86)
+    line, layout = box(False, gap=8)
+    name = label(title, wrap=True)
+    name.setMinimumWidth(130)
+    layout.addWidget(name, 3)
+    if target or module:
+        bar = QProgressBar()
+        bar.setTextVisible(False)
+        bar.setAccessibleName(title)
+        bar.setMinimumWidth(36)
+        # 板块未设最低门数时，仅表示是否覆盖，不把门数上限当作目标。
+        progress = current / target if target else bool(current)
+        bar.setValue(min(100, int(progress * 100)))
+        layout.addWidget(bar, 2)
+    layout.addWidget(value)
+    return line
+
+
 def audit(win):
-    w, l = box(gap=15, pad=(0, 6, 0, 12), kind="paper")
+    w, l = box(gap=14, pad=(0, 6, 0, 12), kind="paper")
     a = win.model.engine("audit", win.model.planning)
     l.addWidget(
         row(
@@ -1150,18 +1189,80 @@ def audit(win):
             button("查看要求", lambda: win.go(5)),
         )
     )
-    for item in a["items"]:
-        x, y = item["current"], item["target"]
-        p = QProgressBar()
-        p.setTextVisible(False)
-        p.setValue(min(100, int(x * 100 / y)))
-        l.addWidget(
-            row(
-                (label(item["label"], wrap=True), 3),
-                (p, 3),
-                (label(f"{x} / {y} {item['unit']}", 14, ACCENT, True), 2),
-            )
+    items = {item["key"]: item for item in a["items"]}
+    rules = win.s["curriculum"] or {}
+
+    def section(title, hint=""):
+        card, body = box(gap=10, pad=14, kind="quiet")
+        card.setAccessibleName(title)
+        heading = label(title, 17, bold=True)
+        body.addWidget(row(heading, None, label(hint, 13, MUTE)) if hint else heading)
+        body.addWidget(box(kind="line")[0])
+        return card, body
+
+    def subheading(title):
+        return row(label(title, 13, MUTE, True), (box(kind="line")[0], 1))
+
+    def requirement(item):
+        return _progress_row(
+            item["label"], item["current"], item["target"], item["unit"]
         )
+
+    categories, credits = section("通识课类别")
+    cap = rules.get("maxPerModule", 2)
+    modules, coverage = section("课程板块", f"每板块最多 {cap} 门" if cap else "")
+    l.addWidget(row((categories, 1), (modules, 1), gap=16))
+
+    for key, title, count in (
+        ("total", "通识总学分", a["core"] + a["elective"]),
+        ("core", "核心课学分", a["core"]),
+        ("elective", "选修课学分", a["elective"]),
+    ):
+        target = items.get(key, {}).get("target")
+        credits.addWidget(_progress_row(title, count, target))
+    if a["groups"]:
+        credits.addWidget(subheading("核心课分项"))
+        for group, count in a["groups"].items():
+            credits.addWidget(_progress_row(group, count, items[group]["target"]))
+
+    covered = sum(n > 0 for n in a["modules"].values())
+    minimum = items.get("modules", {}).get("target")
+    coverage.addWidget(_progress_row("覆盖板块", covered, minimum, "个"))
+    minimums = {
+        item["label"]: item["target"]
+        for item in a["items"]
+        if item["key"] in ("art", "writing")
+    }
+    for name, count in a["modules"].items():
+        coverage.addWidget(
+            _progress_row(name, count, minimums.get(name), "门", module=True)
+        )
+
+    extra_credits, extra_modules = [], []
+    for i, category in enumerate(rules.get("categories", [])):
+        group = extra_modules if category["kind"] == "module" else extra_credits
+        group.append(items[f"category-{i}"])
+    required = [item for key, item in items.items() if key.startswith("required-")]
+    for layout, title, entries in (
+        (credits, "自定义类别", extra_credits),
+        (credits, "指定必修课", required),
+        (coverage, "自定义板块要求", extra_modules),
+    ):
+        if entries:
+            layout.addWidget(subheading(title))
+            for item in entries:
+                layout.addWidget(requirement(item))
+    credits.addStretch()
+    coverage.addStretch()
+
+    entrepreneurship = items.get("entrepreneurship")
+    hint = "「创新类」核心课不会自动计入创新创业学分" if entrepreneurship else ""
+    innovation, body = section("创新创业", hint)
+    if entrepreneurship:
+        body.addWidget(requirement(entrepreneurship))
+    else:
+        body.addWidget(muted("当前培养方案未对本年级单设创新创业学分要求。"))
+    l.addWidget(innovation)
     for v in a["violations"]:
         l.addWidget(label(v, 14, ACCENT, wrap=True))
     l.addWidget(

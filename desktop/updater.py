@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from .ui import ACCENT, MUTE, box, button, combo, label, muted, row
 
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.2.4"
 REPO = "Martin551199/XJTU-General-Education-Course-Planning"
 RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_LATEST_WEB = f"https://github.com/{REPO}/releases/latest"

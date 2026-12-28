@@ -55,14 +55,14 @@ def main():
                 break
             QTest.qWait(50)
         assert win.result and win.result["plans"]
-        capture(4, 256)
+        capture(4, 281)
         win.go(4)
         win.content.findChild(QLineEdit).setText("CORE100103")
         capture(5, 282)
         win.go(5)
         capture(6, 250)
         win.go(6)
-        capture(7, 215)
+        capture(7, 424)
         win.go(7)
         capture(8, 355)
         sample = snapshot(

@@ -7,9 +7,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QTableWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QLineEdit,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+)
 
 from desktop.app import Window
 from desktop.model import Model, merge
@@ -154,6 +162,79 @@ class NativeTests(unittest.TestCase):
         self.m.state["curriculum"]["name"] = "自定义通识要求"
         self.win.go(1)
         self.assertIn("自定义通识要求", texts())
+
+    def audit_sections(self):
+        self.win.go(6)
+        self.app.processEvents()
+        self.assertEqual(self.win.content.horizontalScrollBar().maximum(), 0)
+        return {
+            panel.accessibleName(): {
+                bar.accessibleName(): (
+                    bar.parentWidget().findChildren(QLabel)[-1].text(),
+                    bar.value(),
+                )
+                for bar in panel.findChildren(QProgressBar)
+            }
+            for panel in self.win.content.findChildren(QFrame, "quiet")
+        }
+
+    def test_audit_groups_credits_modules_and_entrepreneurship(self):
+        self.m.add(self.m.by_id["CORE100101[01]"])
+        self.m.add(self.m.by_id["GNED107510[01]"], retained=True)
+        sections = self.audit_sections()
+        self.assertEqual(list(sections), ["通识课类别", "课程板块", "创新创业"])
+        credits = sections["通识课类别"]
+        self.assertEqual(credits["通识总学分"], ("2 / 12 学分", 16))
+        self.assertEqual(credits["核心课学分"], ("2 / 6 学分", 33))
+        self.assertEqual(credits["选修课学分"], ("0 / 6 学分", 0))
+        self.assertEqual(credits["创新类"], ("2 / 2 学分", 100))
+        modules = sections["课程板块"]
+        self.assertEqual(list(modules), ["覆盖板块", *self.m.modules])
+        self.assertEqual(modules["覆盖板块"], ("1 / 3 个", 33))
+        self.assertEqual(modules["科学探索与技术创新"], ("已修 1 门", 100))
+        self.assertEqual(modules["全球视野与中国道路"], ("已修 0 门", 0))
+        self.assertEqual(modules["文化传承与艺术审美"], ("0 / 1 门", 0))
+        self.assertEqual(modules["经典导读与学术写作"], ("0 / 1 门", 0))
+        self.assertEqual(sections["创新创业"]["创新创业课程"], ("0 / 2 学分", 0))
+
+        self.m.add(self.m.by_id["GNED100609[01]"])
+        sections = self.audit_sections()
+        self.assertEqual(sections["创新创业"]["创新创业课程"], ("2 / 2 学分", 100))
+        self.assertEqual(sections["课程板块"]["覆盖板块"], ("2 / 3 个", 66))
+
+    def test_audit_keeps_major_and_custom_rules_without_adding_targets(self):
+        self.m.state["cohort"] = 2023
+        self.m.state["curriculum"] = self.m.presets()[1]["curriculum"]
+        sections = self.audit_sections()
+        self.assertIn("CORE100204 能源互联网", sections["通识课类别"])
+        self.assertFalse(sections["创新创业"])
+
+        rules = self.m.engine("blank")
+        rules["categories"] = [
+            {
+                "name": "艺术学分",
+                "kind": "module",
+                "scope": "all",
+                "values": [self.m.modules[2]],
+                "target": 3,
+            },
+            {
+                "name": "指定课程学分",
+                "kind": "course",
+                "scope": "all",
+                "values": ["CORE100101"],
+                "target": 2,
+            },
+        ]
+        self.m.state["curriculum"] = self.m.engine("validate", rules)
+        self.m.add(self.m.by_id["CORE100101[01]"])
+        sections = self.audit_sections()
+        self.assertEqual(sections["通识课类别"]["指定课程学分"], ("2 / 2 学分", 100))
+        self.assertNotIn("创新类", sections["通识课类别"])
+        self.assertNotIn("覆盖板块", sections["课程板块"])
+        self.assertEqual(sections["课程板块"]["文化传承与艺术审美"], ("已修 0 门", 0))
+        self.assertEqual(sections["课程板块"]["艺术学分"], ("0 / 3 学分", 0))
+        self.assertFalse(sections["创新创业"])
 
     def test_plan_detailed_reviews_and_exclude_course(self):
         self.win.go(3)
@@ -386,6 +467,20 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(4, len(self.win.result["plans"]))
         self.click("余量优先")
         self.assertEqual("steady", self.win.plan["mode"])
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        cards = [
+            card
+            for card in self.win.content.findChildren(QFrame, "quiet")
+            if card.isVisible()
+        ]
+        self.assertEqual(len(cards), len(self.win.plan["courses"]))
+        category = {"core": "基础通识类核心课", "elective": "基础通识类选修课"}
+        for card, course in zip(cards, self.win.plan["courses"]):
+            fields = [w.text() for w in card.findChildren(QLabel)]
+            self.assertEqual(
+                fields[fields.index("通识课类别") + 1], category[course["type"]]
+            )
+            self.assertEqual(fields[fields.index("课程板块") + 1], course["module"])
         path = Path(self.tmp.name) / "志愿.txt"
         with (
             patch(
