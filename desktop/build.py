@@ -2,16 +2,18 @@
 
 import filecmp
 import hashlib
+import lzma
 import shutil
 from importlib.metadata import distribution
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import PyInstaller.__main__
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from desktop.model import ROOT
+from desktop.runtime import NODE_SHA256, NODE_SIZE
 
 NAME = "西交通识选课规划"
 
@@ -42,17 +44,57 @@ def sync_internal(source: Path, destination: Path):
                     pass
 
 
+def compact_runtime(internal: Path):
+    """Trim only PyInstaller's staging tree, never the source environment."""
+    qt = internal / "PySide6"
+    # Raster QWidget + Fusion, PNG and SVG artwork. No OpenGL or Qt Quick.
+    (qt / "opengl32sw.dll").unlink(missing_ok=True)
+    for translation in (qt / "translations").glob("*.qm"):
+        if not translation.stem.endswith(("_zh_CN", "_zh_TW")):
+            translation.unlink()
+    for category, keep in {
+        "platforms": {"qwindows.dll", "qoffscreen.dll"},
+        "imageformats": {"qico.dll", "qsvg.dll"},
+    }.items():
+        for plugin in (qt / "plugins" / category).glob("*.dll"):
+            if plugin.name not in keep:
+                plugin.unlink()
+
+    driver = internal / "playwright/driver"
+    for extra in ("types", "lib/vite"):
+        path = driver / "package" / extra
+        if path.is_dir():
+            shutil.rmtree(path)
+    node = driver / "node.exe"
+    with node.open("rb") as stream:
+        if (
+            node.stat().st_size != NODE_SIZE
+            or hashlib.file_digest(stream, "sha256").hexdigest() != NODE_SHA256
+        ):
+            raise RuntimeError(
+                "Playwright 的 Node 版本已变化，请核对依赖及 desktop/runtime.py"
+            )
+    filters = [{"id": lzma.FILTER_X86}, {"id": lzma.FILTER_LZMA2, "preset": 8}]
+    archive = node.with_suffix(".exe.xz")
+    with node.open("rb") as source, lzma.open(archive, "wb", filters=filters) as dest:
+        shutil.copyfileobj(source, dest, 1024 * 1024)
+    node.unlink()
+
+
 def package(output: Path):
     """Package only the application executable and runtime into the portable ZIP."""
     for filename in ("修改日志.txt", "README.md"):
         shutil.copy2(ROOT / filename, output / filename)
     archive = output / f"{NAME}-Windows-x64.zip"
     tmp = archive.with_suffix(".zip.tmp")
-    with ZipFile(tmp, "w", compression=ZIP_DEFLATED, compresslevel=5) as z:
+    with ZipFile(tmp, "w", compression=ZIP_DEFLATED, compresslevel=9) as z:
         z.write(output / f"{NAME}.exe", Path(NAME) / f"{NAME}.exe")
-        for file in (output / "_internal").rglob("*"):
+        for file in sorted((output / "_internal").rglob("*")):
             if file.is_file():
-                z.write(file, Path(NAME) / file.relative_to(output))
+                method = ZIP_STORED if file.suffix == ".xz" else ZIP_DEFLATED
+                z.write(
+                    file, Path(NAME) / file.relative_to(output), compress_type=method
+                )
     tmp.replace(archive)
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -121,7 +163,9 @@ def build(output: Path = ROOT / "output"):
                 )
     PyInstaller.__main__.run([*args, str(ROOT / "desktop/app.py")])
     # PyInstaller clears its destination on rebuild. Stage outside the shared output.
-    sync_internal(work / "dist" / NAME, output)
+    stage = work / "dist" / NAME
+    compact_runtime(stage / "_internal")
+    sync_internal(stage, output)
     package(output)
 
 

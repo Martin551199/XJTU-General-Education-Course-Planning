@@ -48,7 +48,7 @@ def main():
         win.go(1)
         capture(2, 287)
         win.go(2)
-        capture(3, 281)
+        capture(3, 360)
         win.go(3)
         for _ in range(400):
             if not win.pending:

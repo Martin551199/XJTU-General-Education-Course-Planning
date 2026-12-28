@@ -12,11 +12,24 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .design import apply_window_dwm
 from .model import TYPES, stamp
 from .personal import term_full_label, term_label
 from .schedule import DAYS
 from .sync import manage
-from .ui import ACCENT, MUTE, box, button, dialog, fill, label, muted, row, table
+from .ui import (
+    ACCENT,
+    MUTE,
+    box,
+    button,
+    dialog,
+    fill,
+    label,
+    muted,
+    palette,
+    row,
+    table,
+)
 
 
 def weeks_text(values):
@@ -50,6 +63,7 @@ class Account(QDialog):
         self.running = self.changed = False
         self.setWindowTitle("交大账号与同步")
         self.resize(min(900, win.width() - 28), min(655, win.height() - 35))
+        apply_window_dwm(self, dark=palette().is_dark)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(12)

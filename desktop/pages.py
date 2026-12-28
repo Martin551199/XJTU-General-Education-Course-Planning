@@ -1,9 +1,10 @@
 import re
+import time
 import unicodedata
 import urllib.parse
 from copy import deepcopy
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -13,13 +14,15 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLineEdit,
     QMessageBox,
-    QProgressBar,
     QStackedWidget,
     QTextEdit,
 )
 from shiboken6 import isValid
 
+from companion import desktop_sync
+
 from . import forms
+from .design import THEME, AnimatedProgressBar, ProgressRing
 from .model import (
     MAX_TARGET,
     MAX_TERM_CORE,
@@ -27,6 +30,7 @@ from .model import (
     ROOT,
     TYPES,
     generate,
+    merge,
     rating,
     stamp,
     write_file,
@@ -44,6 +48,7 @@ from .reviews import (
     submit_to_endpoint,
 )
 from .schedule import Grid, legend_row
+from .sync import apply_merged, create_school_job
 from .ui import (
     ACCENT,
     INK,
@@ -56,10 +61,12 @@ from .ui import (
     icon,
     label,
     muted,
+    palette,
     row,
     scroll,
     svg,
     table,
+    tooltip_text,
 )
 
 
@@ -349,20 +356,34 @@ def _excluded_bar(win, target_page):
             gap=10,
         )
     )
-    chunk_size = 4
+    chunk_size = 3
+    tags, rows = box(gap=5)
     for start in range(0, len(excluded), chunk_size):
         chips = []
         for item in excluded[start : start + chunk_size]:
             text = item.get("name") or item.get("code")
-            if len(text) > 16:
-                text = text[:15] + "…"
-            chip = button(f"{text}  ×", lambda it=item: restore_one(it), "chip")
+            chip = button("", lambda it=item: restore_one(it), "chip")
+            chip.ensurePolished()
+            chip.setText(
+                chip.fontMetrics().elidedText(text, Qt.ElideRight, 150) + "  ×"
+            )
+            chip.setAccessibleName(f"恢复推荐《{text}》")
             chip.setToolTip(
-                f"点击恢复：{item.get('name', '')} {item.get('code', '')}".strip()
+                tooltip_text(
+                    f"点击恢复：{item.get('name', '')} {item.get('code', '')}".strip()
+                )
             )
             chips.append(chip)
         chips.append(None)
-        cl.addWidget(row(*chips, gap=6))
+        rows.addWidget(row(*chips, gap=6))
+    if len(excluded) > 2 * chunk_size:
+        area = scroll(tags)
+        area.setFixedHeight(
+            2 * rows.itemAt(0).widget().sizeHint().height() + rows.spacing()
+        )
+        cl.addWidget(area)
+    else:
+        cl.addWidget(tags)
     return card
 
 
@@ -455,6 +476,7 @@ def preferences(win):
     for title, key in [
         ("排除民间平均评价低于 3 分的课程（无评分课程保留）", "avoidNegative"),
         ("允许有未排定实践的课程，具体时间需自行确认", "allowPractice"),
+        ("进入志愿方案时自动同步课程库（需已登录，3 分钟内不重复）", "autoSyncCatalog"),
     ]:
         check = QCheckBox(title)
         check.setChecked(win.s[key])
@@ -546,12 +568,126 @@ def _review_snippet(win, c):
 
 def plans(win):
     w, l = box(gap=12, pad=(0, 6, 0, 12), kind="paper")
+    if win._plan_sync:
+        silent = win._plan_sync == "auto"
+        win._plan_sync = None
+        win._catalog_synced_at = time.monotonic()
+        win._catalog_sync_banner = ""
+        win._catalog_sync_error = False
+        job = create_school_job(win)
+        job["silent"] = silent
+        try:
+            worker = win.session.submit_catalog(job)
+        except OSError as exc:
+            win._catalog_sync_banner = (
+                f"同步课程库暂不可用（{exc}），已按当前课程库排课。"
+            )
+            win._catalog_sync_error = True
+        else:
+            l.addStretch()
+            l.addWidget(
+                label("正在从交大同步最新课程库…", 17, ACCENT, True),
+                0,
+                Qt.AlignCenter,
+            )
+            status = muted(job["message"])
+            status.setAlignment(Qt.AlignCenter)
+            l.addWidget(status)
+            bar = AnimatedProgressBar(accent_color=palette().accent, height=6)
+            bar.setRange(0, 0)
+            l.addWidget(bar)
+
+            def skip_details():
+                skip_detail_btn.setEnabled(False)
+                status.setText("正在跳过剩余详情，准备应用完整课程列表…")
+                desktop_sync.update(job, skip_details=True)
+
+            def skip_sync():
+                win.cancel_plan_sync()
+                win._catalog_synced_at = time.monotonic()
+                win._catalog_sync_error = False
+                win._catalog_sync_banner = "已跳过同步，当前使用本地课程库 · " + stamp(
+                    win.model.data["meta"]["capturedAt"]
+                )
+                win.go(3)
+
+            skip_detail_btn = button("跳过详情", skip_details)
+            skip_detail_btn.hide()
+            skip_sync_btn = button("跳过同步，使用当前课程库", skip_sync)
+            l.addWidget(row(None, skip_detail_btn, skip_sync_btn, None, gap=10))
+            l.addStretch()
+
+            timer = QTimer(w)
+
+            def check():
+                with desktop_sync.LOCK:
+                    if not job.get("skip_details"):
+                        status.setText(job["message"])
+                    if job["state"] == "details" and not skip_detail_btn.isVisible():
+                        skip_detail_btn.show()
+                    done = bool(job.get("finished") or not worker.is_alive())
+                    state = job["state"]
+                    msg = job["message"]
+                    payload = job.get("payload")
+                if not done:
+                    return
+                timer.stop()
+                win._active_catalog_sync = None
+                win.account.setEnabled(True)
+                win._catalog_synced_at = time.monotonic()
+                if state == "done" and payload is not None:
+                    win.saved.setText("正在校验交大课程库…")
+
+                    def run_merge():
+                        try:
+                            return (
+                                "ok",
+                                merge(
+                                    payload,
+                                    win.model.bundled,
+                                    win.model.data,
+                                    official=True,
+                                ),
+                            )
+                        except ValueError as exc:
+                            return ("err", str(exc))
+
+                    def done_merge(outcome):
+                        kind, val = outcome
+                        if kind == "ok":
+                            apply_merged(win, val, official=True, target_page=3)
+                        else:
+                            win._catalog_sync_error = True
+                            win._catalog_sync_banner = (
+                                f"同步校验未通过（{val}），已保留并使用当前课程库排课。"
+                            )
+                            win.go(3)
+
+                    win.run(run_merge, done_merge)
+                else:
+                    win._catalog_sync_error = True
+                    if state == "needs_interactive" and silent:
+                        msg = "请点击重试同步，在学校窗口完成验证或选择批次"
+                    win._catalog_sync_banner = (
+                        f"同步未完成（{msg}），已使用当前课程库（"
+                        + stamp(win.model.data["meta"]["capturedAt"])
+                        + "）排课。"
+                    )
+                    win.go(3)
+
+            timer.timeout.connect(check)
+            win._active_catalog_sync = (job, timer)
+            win.account.setEnabled(False)
+            win.next.setEnabled(False)
+            timer.start(200)
+            return w
+
     if win.result is None:
         l.addStretch()
         l.addWidget(
             label("正在核对时段、学分和志愿组合…", 17, ACCENT, True), 0, Qt.AlignCenter
         )
-        bar = QProgressBar()
+        bar = AnimatedProgressBar(accent_color=palette().accent, height=6)
         bar.setRange(0, 0)
         l.addWidget(bar)
         l.addStretch()
@@ -572,6 +708,11 @@ def plans(win):
         data, state = win.model.data, deepcopy(win.model.planning)
         win.run(lambda: generate(data, state), ready)
         return w
+    if win._catalog_sync_error and win._catalog_sync_banner:
+        notice, nl = box(False, 10, (12, 8, 12, 8), "guide")
+        nl.addWidget(label(win._catalog_sync_banner, 13, INK, wrap=True), 1)
+        nl.addWidget(button("重试同步", win.trigger_plan_sync, "dismiss"))
+        l.addWidget(notice)
     ex_bar = _excluded_bar(win, target_page=3)
     if ex_bar is not None:
         l.addWidget(ex_bar)
@@ -618,6 +759,7 @@ def plans(win):
             l.addWidget(row(*raise_actions))
         l.addWidget(
             row(
+                button("重新同步课程库", win.trigger_plan_sync, "add", "data"),
                 button("检查修读记录", lambda: win.go(1)),
                 button("查看课程库", lambda: win.go(4)),
                 None,
@@ -636,16 +778,24 @@ def plans(win):
         tabs.addButton(b, j)
         buttons.append((b, 1))
     l.addWidget(row(*buttons))
-    l.addWidget(
-        muted(
-            f"{result['eligible']} 个可选教学班   ·   {result['combinations']:,} 个可行组合   ·   "
-            + (
-                f"当前只能安排 {len(result['plans'][0]['courses'])} 门新课"
-                if result["fallback"]
-                else "点击课程名可看详细评价，不想要某门课可一键排除重排"
-            )
+    sync_info = (
+        win._catalog_sync_banner
+        if (win._catalog_sync_banner and not win._catalog_sync_error)
+        else "课程库采集于 " + stamp(win.model.data["meta"]["capturedAt"])
+    )
+    summary_text = (
+        f"{result['eligible']} 个可选教学班   ·   {result['combinations']:,} 个可行组合   ·   "
+        + (
+            f"当前只能安排 {len(result['plans'][0]['courses'])} 门新课"
+            if result["fallback"]
+            else sync_info
         )
     )
+    preview_btn = button("预览课表", lambda: preview(win), "add", "calendar")
+    preview_btn.setToolTip("查看本套志愿与当前课表的每周时段排布")
+    sync_btn = button("同步课程库", win.trigger_plan_sync, "link", "data")
+    sync_btn.setToolTip("从交大选课系统刷新最新通识课列表与余量")
+    l.addWidget(row((muted(summary_text), 1), sync_btn, preview_btn, gap=8))
     holder, h = box()
     l.addWidget(holder, 1)
 
@@ -660,6 +810,8 @@ def plans(win):
         keep_tab = win.selected_plan
         win.model.exclude_course(course)
         win.save()
+        if hasattr(win, "notify"):
+            win.notify(f"已排除《{course['name']}》，正在重排替代方案", kind="info")
         win.selected_plan = keep_tab
         win.go(3)
 
@@ -711,17 +863,22 @@ def plans(win):
         v.addWidget(
             row(
                 label("预计修读进展", 16, bold=True),
+                label(
+                    "含本学期在修与本套志愿 · 蓝色为本套志愿新增，红色为尚未达标",
+                    12,
+                    MUTE,
+                ),
                 None,
-                button("预览课表", lambda: preview(win)),
+                gap=12,
             )
         )
-        v.addWidget(
-            muted(
-                "    ·    ".join(p["differences"]) or "本套方案不会减少当前学分缺口。"
-            )
+        before_audit = result.get("before") or win.model.engine(
+            "audit", win.model.planning
         )
+        _add_audit_panels(win, v, p["after"], before=before_audit)
         if p["after"]["violations"]:
-            v.addWidget(muted("  ".join(p["after"]["violations"])))
+            for violation in p["after"]["violations"]:
+                v.addWidget(label(violation, 13, ACCENT, wrap=True))
         v.addStretch()
         h.addWidget(scroll(body))
 
@@ -1072,11 +1229,47 @@ def catalog(win):
             t.selectRow(0)
         view.setEnabled(bool(found))
 
+    def _debounced_search(edit, callback):
+        timer = QTimer(edit)
+        timer.setSingleShot(True)
+        timer.setInterval(100)
+        timer.timeout.connect(callback)
+        typing_flag = [False]
+
+        def on_edited(_text):
+            typing_flag[0] = True
+            timer.start()
+
+        def on_changed(_text):
+            if typing_flag[0]:
+                typing_flag[0] = False
+                return
+            timer.stop()
+            callback()
+
+        edit.textEdited.connect(on_edited)
+        edit.textChanged.connect(on_changed)
+
     l.addWidget(row(count, None, view))
     for b in [kind, mod, status]:
         b.currentIndexChanged.connect(refresh)
-    q.textChanged.connect(refresh)
+    _debounced_search(q, refresh)
     t.cellDoubleClicked.connect(lambda *_: open_selected())
+
+    def refresh_catalog():
+        selected = (
+            found[t.currentRow()]["id"] if 0 <= t.currentRow() < len(found) else None
+        )
+        position = t.verticalScrollBar().value()
+        win.reasons = all_reasons(win)
+        refresh()
+        for index, course in enumerate(found):
+            if course["id"] == selected:
+                t.selectRow(index)
+                t.verticalScrollBar().setValue(position)
+                break
+
+    w.refresh_catalog = refresh_catalog
     refresh()
     return w
 
@@ -1155,87 +1348,152 @@ def curriculum(win):
     return scroll(w)
 
 
-def _progress_row(title, current, target, unit="学分", *, module=False):
-    if target:
-        text = f"{current} / {target} {unit}"
+def _progress_row(title, current, target, unit="学分", *, module=False, before=None):
+    p = THEME.palette
+    changed = before is not None and current != before
+    if changed:
+        text = (
+            f"{before:g} → {current:g} / {target:g} {unit}"
+            if target
+            else f"{before:g} → {current:g} {unit}"
+        )
+        color = p.info
+    elif target:
+        text = f"{current:g} / {target:g} {unit}"
+        color = ACCENT if current < target else INK
     else:
-        text = f"已修 {current} {unit}" if module else f"{current} {unit}"
-    value = label(text, 14, ACCENT if target and current < target else INK, True)
+        text = (
+            f"{current:g} {unit}"
+            if before is not None
+            else (f"已修 {current:g} {unit}" if module else f"{current:g} {unit}")
+        )
+        color = MUTE if before is not None else INK
+    compact = before is not None
+    value = label(text, 13 if compact else 14, color, True)
     value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    value.setMinimumWidth(86)
+    value.setMinimumWidth(110 if compact else 86)
     line, layout = box(False, gap=8)
-    name = label(title, wrap=True)
-    name.setMinimumWidth(130)
+    name = label(
+        title,
+        13 if compact else 14,
+        INK if (not compact or changed or (target and current < target)) else MUTE,
+        bold=changed,
+        wrap=True,
+    )
+    name.setMinimumWidth(122 if compact else 130)
     layout.addWidget(name, 3)
     if target or module:
-        bar = QProgressBar()
-        bar.setTextVisible(False)
+        bar_color = (
+            p.info if changed else (p.success if target and current >= target else None)
+        )
+        bar = AnimatedProgressBar(accent_color=bar_color, height=6)
         bar.setAccessibleName(title)
-        bar.setMinimumWidth(36)
+        bar.setMinimumWidth(28 if compact else 36)
         # 板块未设最低门数时，仅表示是否覆盖，不把门数上限当作目标。
         progress = current / target if target else bool(current)
-        bar.setValue(min(100, int(progress * 100)))
-        layout.addWidget(bar, 2)
+        bar.set_value_immediate(min(100, int(progress * 100)))
+        layout.addWidget(bar, 1 if compact else 2)
     layout.addWidget(value)
     return line
 
 
-def audit(win):
-    w, l = box(gap=14, pad=(0, 6, 0, 12), kind="paper")
-    a = win.model.engine("audit", win.model.planning)
-    l.addWidget(
-        row(
-            (label(win.model.program, 18, bold=True, wrap=True), 1),
-            button("查看要求", lambda: win.go(5)),
-        )
-    )
+def _add_audit_panels(win, target_layout, a, *, before=None):
     items = {item["key"]: item for item in a["items"]}
+    before_items = {item["key"]: item for item in before["items"]} if before else {}
     rules = win.s["curriculum"] or {}
+    compact = before is not None
 
     def section(title, hint=""):
-        card, body = box(gap=10, pad=14, kind="quiet")
+        card, body = box(
+            gap=8 if compact else 10,
+            pad=12 if compact else 14,
+            kind="progress" if compact else "quiet",
+        )
         card.setAccessibleName(title)
-        heading = label(title, 17, bold=True)
-        body.addWidget(row(heading, None, label(hint, 13, MUTE)) if hint else heading)
+        heading = label(title, 15 if compact else 17, bold=True)
+        body.addWidget(
+            row(heading, None, label(hint, 12 if compact else 13, MUTE))
+            if hint
+            else heading
+        )
         body.addWidget(box(kind="line")[0])
         return card, body
 
     def subheading(title):
-        return row(label(title, 13, MUTE, True), (box(kind="line")[0], 1))
+        return row(
+            label(title, 12 if compact else 13, MUTE, True),
+            (box(kind="line")[0], 1),
+        )
 
     def requirement(item):
+        old = before_items.get(item["key"], {}).get("current") if before else None
         return _progress_row(
-            item["label"], item["current"], item["target"], item["unit"]
+            item["label"],
+            item["current"],
+            item["target"],
+            item["unit"],
+            before=old,
         )
 
     categories, credits = section("通识课类别")
     cap = rules.get("maxPerModule", 2)
     modules, coverage = section("课程板块", f"每板块最多 {cap} 门" if cap else "")
-    l.addWidget(row((categories, 1), (modules, 1), gap=16))
+    target_layout.addWidget(
+        row((categories, 1), (modules, 1), gap=14 if compact else 16)
+    )
 
-    for key, title, count in (
-        ("total", "通识总学分", a["core"] + a["elective"]),
-        ("core", "核心课学分", a["core"]),
-        ("elective", "选修课学分", a["elective"]),
+    for key, title, count, old_count in (
+        (
+            "total",
+            "通识总学分",
+            a["core"] + a["elective"],
+            (before["core"] + before["elective"]) if before else None,
+        ),
+        ("core", "核心课学分", a["core"], before["core"] if before else None),
+        (
+            "elective",
+            "选修课学分",
+            a["elective"],
+            before["elective"] if before else None,
+        ),
     ):
         target = items.get(key, {}).get("target")
-        credits.addWidget(_progress_row(title, count, target))
+        credits.addWidget(_progress_row(title, count, target, before=old_count))
     if a["groups"]:
         credits.addWidget(subheading("核心课分项"))
+        before_groups = before.get("groups", {}) if before else {}
         for group, count in a["groups"].items():
-            credits.addWidget(_progress_row(group, count, items[group]["target"]))
+            credits.addWidget(
+                _progress_row(
+                    group,
+                    count,
+                    items[group]["target"],
+                    before=before_groups.get(group) if before else None,
+                )
+            )
 
     covered = sum(n > 0 for n in a["modules"].values())
+    before_covered = sum(n > 0 for n in before["modules"].values()) if before else None
     minimum = items.get("modules", {}).get("target")
-    coverage.addWidget(_progress_row("覆盖板块", covered, minimum, "个"))
+    coverage.addWidget(
+        _progress_row("覆盖板块", covered, minimum, "个", before=before_covered)
+    )
     minimums = {
         item["label"]: item["target"]
         for item in a["items"]
         if item["key"] in ("art", "writing")
     }
+    before_modules = before.get("modules", {}) if before else {}
     for name, count in a["modules"].items():
         coverage.addWidget(
-            _progress_row(name, count, minimums.get(name), "门", module=True)
+            _progress_row(
+                name,
+                count,
+                minimums.get(name),
+                "门",
+                module=True,
+                before=before_modules.get(name) if before else None,
+            )
         )
 
     extra_credits, extra_modules = [], []
@@ -1256,13 +1514,78 @@ def audit(win):
     coverage.addStretch()
 
     entrepreneurship = items.get("entrepreneurship")
-    hint = "「创新类」核心课不会自动计入创新创业学分" if entrepreneurship else ""
-    innovation, body = section("创新创业", hint)
-    if entrepreneurship:
-        body.addWidget(requirement(entrepreneurship))
+    if entrepreneurship or not compact:
+        hint = "「创新类」核心课不会自动计入创新创业学分" if entrepreneurship else ""
+        innovation, body = section("创新创业", hint)
+        if entrepreneurship:
+            body.addWidget(requirement(entrepreneurship))
+        else:
+            body.addWidget(muted("当前培养方案未对本年级单设创新创业学分要求。"))
+        target_layout.addWidget(innovation)
+
+
+def audit(win):
+    w, l = box(gap=14, pad=(0, 6, 0, 12), kind="paper")
+    a = win.model.engine("audit", win.model.planning)
+    l.addWidget(
+        row(
+            (label(win.model.program, 18, bold=True, wrap=True), 1),
+            button("查看要求", lambda: win.go(5)),
+        )
+    )
+    items_map = {item["key"]: item for item in a["items"]}
+    got = a["core"] + a["elective"]
+    total_target = items_map.get("total", {}).get("target", 0)
+    covered_mods = sum(n > 0 for n in a["modules"].values())
+    mod_target = items_map.get("modules", {}).get("target", 0)
+    hero, hl = box(False, gap=18, pad=(18, 14, 18, 14), kind="insetCard")
+    ring = ProgressRing(size=66, thickness=6, show_percent=True)
+    ring.set_progress(got, total_target, animate=False)
+    hl.addWidget(ring)
+    hero_info, hil = box(gap=4)
+    if total_target > 0:
+        remain = max(0, total_target - got)
+        if got > total_target:
+            delta_desc = f"已超额完成 {got - total_target:g} 学分"
+            delta_tone = THEME.palette.success
+        elif remain == 0:
+            delta_desc = "总学分已达标"
+            delta_tone = THEME.palette.success
+        else:
+            delta_desc = f"距离总目标还差 {remain:g} 学分"
+            delta_tone = MUTE
+        big_text = f"{got:g} / {total_target:g} 学分"
     else:
-        body.addWidget(muted("当前培养方案未对本年级单设创新创业学分要求。"))
-    l.addWidget(innovation)
+        delta_desc = "当前方案未设通识总学分下限"
+        delta_tone = MUTE
+        big_text = f"已修 {got:g} 学分"
+    hil.addWidget(
+        row(
+            label(big_text, 24, INK, True),
+            label(
+                "全部达标" if a["complete"] else delta_desc,
+                13,
+                THEME.palette.success if a["complete"] else delta_tone,
+                True,
+            ),
+            None,
+            gap=12,
+        )
+    )
+    hil.addWidget(
+        muted(
+            f"核心课 {a['core']:g} 学分   ·   选修课 {a['elective']:g} 学分   ·   "
+            + (
+                f"覆盖 {covered_mods} / {mod_target:g} 个板块"
+                if mod_target
+                else f"覆盖 {covered_mods} 个板块"
+            )
+            + "（仅统计已修完课程，不含本学期在修）"
+        )
+    )
+    hl.addWidget(hero_info, 1)
+    l.addWidget(hero)
+    _add_audit_panels(win, l, a)
     for v in a["violations"]:
         l.addWidget(label(v, 14, ACCENT, wrap=True))
     l.addWidget(
@@ -1679,9 +2002,27 @@ def reviews_page(win):
             tbl.selectRow(0)
         view_btn.setEnabled(bool(shown_records))
 
+    rev_search_timer = QTimer(search_edit)
+    rev_search_timer.setSingleShot(True)
+    rev_search_timer.setInterval(100)
+    rev_search_timer.timeout.connect(refresh_table)
+    rev_typing = [False]
+
+    def _on_rev_edited(_text):
+        rev_typing[0] = True
+        rev_search_timer.start()
+
+    def _on_rev_changed(_text):
+        if rev_typing[0]:
+            rev_typing[0] = False
+            return
+        rev_search_timer.stop()
+        refresh_table()
+
     for wgt in (rating_filter, source_filter):
         wgt.currentIndexChanged.connect(refresh_table)
-    search_edit.textChanged.connect(refresh_table)
+    search_edit.textEdited.connect(_on_rev_edited)
+    search_edit.textChanged.connect(_on_rev_changed)
     tbl.cellDoubleClicked.connect(lambda *_: open_selected_record())
     tl.addWidget(row(count_label, None, write_btn, view_btn))
     refresh_table()

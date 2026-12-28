@@ -291,7 +291,7 @@
       plans.push({...best,courses:ordered,mode,title:titles[mode],differences});
     }
     const fallbackMsg=actualSize===2?'没有三门同时可行的组合（每学期最多 1 核心 + 2 选修），已给出两门课程方案。':(slots===3?'没有三门或两门同时可行的组合（每学期最多 1 核心 + 2 选修），已给出一门课程方案。':'没有两门同时可行的组合（每学期最多 1 核心 + 2 选修），已给出一门课程方案。');
-    return {plans,eligible:candidates.length,combinations,fallback,message:fallback?fallbackMsg:'每套方案为独立选择（遵守每学期最多 1 门核心 + 2 门选修）；请按学校系统要求填写各门课程的教学班志愿。余量不代表录取概率。'};
+    return {plans,before,eligible:candidates.length,combinations,fallback,message:fallback?fallbackMsg:'每套方案为独立选择（遵守每学期最多 1 门核心 + 2 门选修）；请按学校系统要求填写各门课程的教学班志愿。余量不代表录取概率。'};
   }
   const api={MODULES,GROUPS,MAX_TARGET,MAX_TERM_CORE,MAX_TERM_ELECTIVE,norm,weeks,parseSession,prepare,overlaps,conflict,busyConflict,same,isExcluded,dedupe,audit,pressure,retainedError,eligible,generate};
   if(typeof module!=='undefined')module.exports=api; else root.Planner=api;

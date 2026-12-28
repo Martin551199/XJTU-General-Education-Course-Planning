@@ -1,8 +1,9 @@
-from pathlib import Path
+"""Stable widget factory facade backed by desktop.design Fluent 2 tokens."""
+
+from html import escape
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
-from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -18,146 +19,47 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-ACCENT = "#d52318"
-INK = "#121212"
-MUTE = "#595959"
+from .design import (
+    DARK_PALETTE,
+    LIGHT_PALETTE,
+    PATHS,
+    THEME,
+    AnimatedProgressBar,
+    ProgressRing,
+    apply_window_dwm,
+    build_stylesheet,
+    step_badge_icon,
+    svg,
+)
+from .design import icon as _design_icon
 
-STYLE = """
-QWidget {font-family:"Arial","Microsoft YaHei UI"; font-size:14px; color:#121212;}
-QWidget#main, QDialog, QFrame#paper {background:#fff;}
-QWidget#rail {background:#fafafa; border-right:1px solid #cacaca;}
-QFrame#guide {background:#f2f2f2; border-left:3px solid #d52318;}
-QFrame#quiet {background:#f5f5f5;}
-QFrame#line {background:#d7d7d7; max-height:1px; min-height:1px;}
-QFrame#rule {background:#151515; max-height:2px; min-height:2px;}
-QLabel {background:transparent;}
-QPushButton {background:#eaeaea; color:#121212; border:1px solid #eaeaea; font-weight:700; padding:9px 14px;}
-QPushButton:hover {background:#ddd; border-color:#ccc;}
-QPushButton:pressed {background:#cfcfcf;}
-QPushButton#primary {background:#d52318; color:white; border-color:#d52318; padding:12px 22px;}
-QPushButton#primary:hover {background:#b11910; border-color:#b11910;}
-QPushButton#primary:pressed {background:#97170f;}
-QPushButton#add {background:#191919; color:white; border-color:#191919; padding:10px 13px;}
-QPushButton#add:hover {background:#383838; border-color:#383838;}
-QPushButton#link {padding:8px 12px;}
-QPushButton#dismiss {background:white; border-color:#ccc; padding:6px 11px;}
-QPushButton#dismiss:hover {border-color:#333;}
-QPushButton#remove {background:#e7e7e7; color:#ae2118; border-color:#e7e7e7; padding:5px 9px;}
-QPushButton#remove:hover {background:#fbe4e2; border-color:#e7c3c0;}
-QPushButton#courseTitle {text-align:left; background:transparent; color:#121212; border:none; padding:2px 0px; font-size:17px; font-weight:700;}
-QPushButton#courseTitle:hover {color:#d52318;}
-QPushButton#courseTitle:focus {color:#d52318;}
-QPushButton#chip {background:#fff; color:#121212; border:1px solid #cfcfcf; font-size:12px; font-weight:400; padding:4px 9px;}
-QPushButton#chip:hover {background:#fbe4e2; color:#ae2118; border-color:#e7c3c0;}
-QPushButton#nav {text-align:left; color:#1a1a1a; background:#efefef; border:1px solid #efefef; font-size:15px; padding:11px 13px; font-weight:400;}
-QPushButton#nav:hover {background:#e2e2e2; border-color:#e2e2e2; border-left-color:#d52318;}
-QPushButton#nav:checked {background:#151515; border-color:#151515; color:white; font-weight:700;}
-QPushButton#account {text-align:left; background:#efefef; border:1px solid #d7d7d7; border-left:3px solid #151515; padding:0px;}
-QPushButton#account[active="true"] {border-left:3px solid #d52318;}
-QPushButton#account:hover {background:#e4e4e4; border-color:#c6c6c6; border-left-color:#d52318;}
-QPushButton#account:pressed {background:#d8d8d8;}
-QPushButton#help {background:#f3f3f3; color:#444; border:1px solid #d7d7d7; font-size:12px; font-weight:400; padding:5px 10px;}
-QPushButton#help:hover {background:#e6e6e6; color:#121212; border-color:#bdbdbd;}
-QPushButton#help:pressed {background:#d8d8d8;}
-QPushButton#update {background:#fdf2f1; color:#d52318; border:1px solid #e8b4b0; font-size:12px; font-weight:700; padding:5px 10px;}
-QPushButton#update:hover {background:#fae2df; border-color:#d52318;}
-QPushButton#update:pressed {background:#f3cdc8;}
-QPushButton#tab {padding:8px 12px; background:#efefef; border:1px solid #efefef; font-weight:400;}
-QPushButton#tab:hover {background:#ddd; border-color:#ddd;}
-QPushButton#tab:checked {background:#151515; border-color:#151515; color:white; font-weight:700;}
-QPushButton:focus,QPushButton#nav:focus,QPushButton#account:focus,QPushButton#help:focus,QPushButton#update:focus,QPushButton#tab:focus,QPushButton#link:focus,QPushButton#add:focus,QPushButton#dismiss:focus,QPushButton#remove:focus {border-color:#d52318;}
-QPushButton#primary:focus {border-color:#171717;}
-QPushButton:disabled,QPushButton#tab:disabled,QPushButton#link:disabled,QPushButton#primary:disabled {background:#f2f2f2; color:#838383; border-color:#f2f2f2;}
-QLineEdit,QComboBox,QAbstractSpinBox,QTextEdit {background:#fff; border:1px solid #bbb; padding:8px 10px; selection-background-color:#171717; selection-color:white;}
-QLineEdit:focus,QComboBox:focus,QAbstractSpinBox:focus,QTextEdit:focus {border-color:#151515;}
-QComboBox {padding-right:24px;}
-QComboBox QAbstractItemView {background:white; selection-background-color:#171717; selection-color:white; outline:0;}
-QCheckBox {spacing:10px; padding:5px 0px;}
-QCheckBox::indicator {width:16px; height:16px; border:1px solid #777; background:white;}
-QCheckBox::indicator:checked {background:#151515; border-color:#151515; image:url("@icons/check.svg");}
-QComboBox::drop-down {width:24px; border:0;}
-QComboBox::down-arrow {width:14px; height:14px; image:url("@icons/drop.svg");}
-QAbstractSpinBox {padding-right:26px;}
-QAbstractSpinBox::up-button,QAbstractSpinBox::down-button {background:#ededed; width:21px; border:none; subcontrol-origin:padding;}
-QAbstractSpinBox::up-button {subcontrol-position:top right;}
-QAbstractSpinBox::down-button {subcontrol-position:bottom right;}
-QAbstractSpinBox::up-button:hover,QAbstractSpinBox::down-button:hover {background:#ddd;}
-QAbstractSpinBox::up-arrow {image:url("@icons/up.svg");width:13px; height:13px;}
-QAbstractSpinBox::down-arrow {image:url("@icons/drop.svg");width:13px; height:13px;}
-QMenu,QComboBox QAbstractItemView,QMessageBox {background:white; color:#121212;}
-QTableWidget {background:white; alternate-background-color:#f6f6f6; border:0; gridline-color:#ddd; selection-background-color:#f9e3e0; selection-color:#121212;}
-QTableWidget::item {padding:5px;}
-QHeaderView::section {background:#1b1b1b; color:white; border:none; padding:10px 6px; font-weight:700;}
-QScrollArea,QScrollArea>QWidget>QWidget {border:none; background:transparent;}
-QScrollBar:vertical {width:8px; background:transparent;}
-QScrollBar::handle:vertical {background:#aaa; min-height:32px;}
-QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
-QProgressBar {background:#e4e4e4; border:none; height:6px; max-height:6px;}
-QProgressBar::chunk {background:#171717;}
-QFrame#rail QProgressBar::chunk {background:#d52318;}
-QToolTip {background:#171717; color:white; padding:6px;}
-"""
-
-PATHS = {
-    "book": "M12 6Q7 3 2 5V19Q7 17 12 20Q17 17 22 19V5Q17 3 12 6V20",
-    "chart": "M4 19V11M11 19V5M18 19V9",
-    "guide": "M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M9 9A3 3 0 1 1 13 12L12 13V14M12 17h.1",
-    "search": "M18 10.5A7.5 7.5 0 1 1 3 10.5A7.5 7.5 0 1 1 18 10.5M16 16L21 21",
-    "next": "M4 12H20M14 6L20 12L14 18",
-    "undo": "M4 10H15A5 5 0 0 1 15 20H10M9 5L4 10L9 15",
-    "tick": "M4 12L9 17L20 6",
-    "data": "M3 11A9 9 0 0 1 19 6L21 9M21 4V9H16M21 13A9 9 0 0 1 5 18L3 15M3 20V15H8",
-    "save": "M4 3H16L21 8V21H3V3H4M8 3V10H16V4M8 21V15H16V21",
-    "edit": "M13 6L18 11M4 16L16 4Q17 3 18 4L20 6Q21 7 20 8L8 20L3 21ZM13 21H21",
-    "settings": "M3 7H7M11 7H21M3 17H13M17 17H21M11 7A2 2 0 1 1 7 7A2 2 0 1 1 11 7M17 17A2 2 0 1 1 13 17A2 2 0 1 1 17 17",
-    "calendar": "M5 5H19Q21 5 21 7V19Q21 21 19 21H5Q3 21 3 19V7Q3 5 5 5M7 3V7M17 3V7M3 10H21M8 15L11 18L16 13",
-    "user": "M20 21V19A4 4 0 0 0 16 15H8A4 4 0 0 0 4 19V21M12 11A4 4 0 1 0 12 3A4 4 0 1 0 12 11",
-    "review": "M4 5H20V16H9L4 20V5M8 9H16M8 12.5H13",
-    "external": "M14 4H20V10M20 4L11 13M18 14V19H5V6H10",
-}
+# Backwards-compatible light-theme constants (call palette() for live theme colors).
+ACCENT = LIGHT_PALETTE.accent
+INK = LIGHT_PALETTE.text_primary
+MUTE = LIGHT_PALETTE.text_secondary
+STYLE = build_stylesheet(LIGHT_PALETTE)
 
 
-STYLE = STYLE.replace("@icons", Path(__file__).resolve().parent.as_posix())
+def palette():
+    return THEME.palette
 
 
-def svg(source, width, height):
-    pix = QPixmap(width * 2, height * 2)
-    pix.fill(Qt.transparent)
-    painter = QPainter(pix)
-    QSvgRenderer(source.encode()).render(painter)
-    painter.end()
-    pix.setDevicePixelRatio(2)
-    return pix
-
-
-def icon(key, color=MUTE):
-    stroke = f'<path d="{PATHS[key]}" fill="none" stroke="{color}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>'
-    return QIcon(
-        svg(
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{stroke}</svg>',
-            24,
-            24,
-        )
-    )
+def icon(key, color=None):
+    return _design_icon(key, color or palette().text_secondary)
 
 
 def number(n, active=False, checked=False):
-    pix = QPixmap(52, 52)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing)
-    if checked and not active:
-        p.drawPixmap(4, 4, 44, 44, icon("tick", INK).pixmap(44, 44))
-    else:
-        p.setPen(QColor("white" if active else MUTE))
-        font = QFont("Arial")
-        font.setPixelSize(32)
-        font.setBold(True)
-        p.setFont(font)
-        p.drawText(pix.rect(), Qt.AlignCenter, f"{n:02}")
-    p.end()
-    pix.setDevicePixelRatio(2)
-    return QIcon(pix)
+    p = palette()
+    return step_badge_icon(
+        n,
+        active=active,
+        checked=checked,
+        accent=p.accent,
+        ink=p.text_primary,
+        mute=p.text_secondary,
+        success=p.success,
+        surface=p.surface,
+    )
 
 
 def box(vertical=True, gap=10, pad=0, kind=""):
@@ -181,15 +83,108 @@ def row(*widgets, gap=10):
     return w
 
 
-def label(text, size=14, color=INK, bold=False, wrap=False):
+def _color_role(color):
+    if color is None or color in (INK, DARK_PALETTE.text_primary):
+        return "primary"
+    if color in (MUTE, DARK_PALETTE.text_secondary):
+        return "secondary"
+    if color in (ACCENT, DARK_PALETTE.accent):
+        return "accent"
+    if color in (LIGHT_PALETTE.info, DARK_PALETTE.info):
+        return "info"
+    if color in (LIGHT_PALETTE.success, DARK_PALETTE.success):
+        return "success"
+    if color in (LIGHT_PALETTE.warning, DARK_PALETTE.warning):
+        return "warning"
+    if color in (LIGHT_PALETTE.error, DARK_PALETTE.error):
+        return "error"
+    return None
+
+
+def _resolve_color(color, role=None):
+    p = palette()
+    resolved_role = role or _color_role(color)
+    if resolved_role == "primary":
+        return p.text_primary
+    if resolved_role == "secondary":
+        return p.text_secondary
+    if resolved_role == "accent":
+        return p.accent
+    if resolved_role == "info":
+        return p.info
+    if resolved_role == "success":
+        return p.success
+    if resolved_role == "warning":
+        return p.warning
+    if resolved_role == "error":
+        return p.error
+    return color or p.text_primary
+
+
+def label(text, size=14, color=None, bold=False, wrap=False):
     w = QLabel()
     w.setTextFormat(Qt.PlainText)
     w.setText(str(text))
+    role = _color_role(color)
+    w.setProperty("_ui_size", size)
+    w.setProperty("_ui_bold", bool(bold))
+    w.setProperty("_ui_role", role or "")
+    w.setProperty("_ui_color", "" if role else str(color or ""))
+    resolved = _resolve_color(color, role)
     w.setStyleSheet(
-        f"font-size:{size}px; color:{color}; font-weight:{'bold' if bold else 'normal'};"
+        f"font-size:{size}px; color:{resolved}; font-weight:{'700' if bold else '400'};"
     )
     w.setWordWrap(wrap)
     return w
+
+
+def retheme_tree(root):
+    """Refresh semantic label colors, button icons, and custom painters in place."""
+    p = palette()
+    for lbl in root.findChildren(QLabel):
+        size = lbl.property("_ui_size")
+        if size is None:
+            continue
+        role = lbl.property("_ui_role") or None
+        raw = lbl.property("_ui_color") or None
+        bold = bool(lbl.property("_ui_bold"))
+        resolved = _resolve_color(raw, role)
+        lbl.setStyleSheet(
+            f"font-size:{size}px; color:{resolved}; font-weight:{'700' if bold else '400'};"
+        )
+    for btn in root.findChildren(QPushButton):
+        sym = btn.property("_ui_symbol")
+        if not sym:
+            continue
+        kind = btn.objectName()
+        if kind == "primary":
+            ic_color = p.accent_text_on
+        elif kind == "add":
+            ic_color = p.strong_fg
+        elif kind == "remove":
+            ic_color = p.error
+        else:
+            ic_color = p.text_primary
+        btn.setIcon(_design_icon(sym, ic_color, 18))
+    for tbl in root.findChildren(QTableWidget):
+        for r in range(tbl.rowCount()):
+            it = tbl.item(r, 0)
+            if it is not None:
+                it.setForeground(QColor(p.text_primary))
+    for bar in root.findChildren(QFrame):
+        bar.update()
+    for bar in root.findChildren(AnimatedProgressBar):
+        if bar._accent_color:
+            role = _color_role(bar._accent_color)
+            if role:
+                bar.set_accent_color(_resolve_color(bar._accent_color, role))
+            else:
+                bar.update()
+        else:
+            bar.update()
+    for ring in root.findChildren(ProgressRing):
+        ring.update()
+    root.update()
 
 
 def muted(text):
@@ -204,13 +199,18 @@ def button(text, fn=None, kind="", symbol=None):
     if fn:
         b.clicked.connect(lambda: fn())
     if symbol:
-        b.setIcon(
-            icon(
-                symbol,
-                "white" if kind in ("primary", "add") else INK,
-            )
-        )
-        b.setIconSize(QSize(18, 18))
+        b.setProperty("_ui_symbol", symbol)
+        p = palette()
+        if kind == "primary":
+            ic_color = p.accent_text_on
+        elif kind == "add":
+            ic_color = p.strong_fg
+        elif kind == "remove":
+            ic_color = p.error
+        else:
+            ic_color = p.text_primary
+        b.setIcon(_design_icon(symbol, ic_color, 18))
+        b.setIconSize(QSize(16, 16))
     return b
 
 
@@ -244,16 +244,25 @@ def table(headings):
     return t
 
 
+def tooltip_text(value):
+    """Keep imported course and review text literal in Qt's auto-rich tooltips."""
+    text = str(value)
+    if "<" in text:
+        return "<span>" + escape(text).replace("\n", "<br>") + "</span>"
+    return text
+
+
 def fill(t, records):
+    p = palette()
     t.setUpdatesEnabled(False)
     t.setRowCount(0)
     t.setRowCount(len(records))
     for r, values in enumerate(records):
         for col, v in enumerate(values):
             item = QTableWidgetItem(str(v))
-            item.setToolTip(str(v))
+            item.setToolTip(tooltip_text(v))
             if not col:
-                item.setForeground(QColor(INK))
+                item.setForeground(QColor(p.text_primary))
             t.setItem(r, col, item)
     t.setUpdatesEnabled(True)
 
@@ -263,8 +272,34 @@ def dialog(parent, title, width=660, height=510):
     d.setWindowTitle(title)
     d.finished.connect(d.deleteLater)
     d.resize(width, height)
+    apply_window_dwm(d, dark=palette().is_dark)
     l = QVBoxLayout(d)
     l.setSpacing(14)
-    l.setContentsMargins(22, 20, 22, 20)
-    l.addWidget(label(title, 21, bold=True))
+    l.setContentsMargins(24, 22, 24, 22)
+    l.addWidget(label(title, 20, bold=True))
     return d, l
+
+
+__all__ = [
+    "ACCENT",
+    "INK",
+    "MUTE",
+    "PATHS",
+    "STYLE",
+    "box",
+    "button",
+    "combo",
+    "dialog",
+    "fill",
+    "icon",
+    "label",
+    "muted",
+    "number",
+    "palette",
+    "retheme_tree",
+    "row",
+    "scroll",
+    "svg",
+    "table",
+    "tooltip_text",
+]

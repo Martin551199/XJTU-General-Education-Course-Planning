@@ -71,8 +71,7 @@ def save_details(model, courses):
         pass
 
 
-def school(win, apply):
-    d, l = dialog(win, "从交大同步到本机", 510, 210)
+def create_school_job(win):
     initial_msg = (
         "正在同一登录窗口打开选课系统…"
         if win.session.online
@@ -82,13 +81,18 @@ def school(win, apply):
             else "正在启动独立的 Edge 窗口…"
         )
     )
-    job = {
+    return {
         "state": "opening",
         "message": initial_msg,
         "cancelled": False,
         "skip_details": False,
         "details": load_details(win.model),
     }
+
+
+def school(win, apply):
+    d, l = dialog(win, "从交大同步到本机", 510, 210)
+    job = create_school_job(win)
     status = muted(job["message"])
     l.addWidget(status)
 
@@ -130,73 +134,92 @@ def school(win, apply):
         win.warn(job["message"])
 
 
+def apply_merged(win, result, *, official=False, target_page=4):
+    m = win.model
+    diff = result["diff"]
+    meta = result["next"]["meta"]
+    old_term = m.term
+    new_term = scope_term(meta["scope"])
+    term_changed = new_term != old_term
+    if result["missing"]:
+        fields = "、".join(result["missing"])
+        question = (
+            f"学校返回「{result['received']}」\n未能识别{fields}。\n\n"
+            f"请核对学校页面，确认实际范围为「{meta['scope']}」吗？\n"
+            "不确定请选 No，保留原课程库。"
+        )
+        if (
+            QMessageBox.question(
+                win,
+                "核对选课范围",
+                question,
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            != QMessageBox.Yes
+        ):
+            if target_page is not None:
+                win.go(target_page)
+            return False
+    lines = [
+        meta["scope"],
+        f"{stamp(meta['capturedAt'])}  ·  {meta['classes']} 个教学班",
+        f"新增 {diff['added']}，移除 {diff['removed']}，变化 {diff['changed']}。",
+    ]
+    if term_changed:
+        lines.append(
+            f"\n规划学期将从「{term_full_label(old_term)}」切换为「{term_full_label(new_term)}」。"
+        )
+        if win.s["school"] and win.s["school"].get("term") != new_term:
+            lines.append(
+                "已同步的旧学期个人课表将暂停避让，更新后请在「交大账号与同步」刷新个人信息。"
+            )
+    lines.append("\n应用到本机？")
+    summary = "\n".join(lines)
+    if (
+        QMessageBox.question(
+            win,
+            "确认更新",
+            summary,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        != QMessageBox.Yes
+    ):
+        if target_page is not None:
+            win.go(target_page)
+        return False
+    try:
+        write_file(m.cache, dump(result["clean"]))
+        save_details(m, result["clean"]["courses"])
+        m.save_archive(result["next"]["courses"], new_term)
+        m.install(result["next"])
+        win.refresh_scope()
+        win.save()
+        win.mark_catalog_synced(meta if official else None, diff)
+        notices = []
+        if any(k not in m.by_id for k in win.s["retained"]):
+            notices.append("部分在修课已不在课程库，请到修读记录核对。")
+        if m.academic.term_mismatch:
+            notices.append(
+                f"已同步的个人课表属于 {term_full_label(m.academic.term)}，"
+                f"与新学期（{term_full_label(m.term)}）不一致，已暂停按旧课表避让。"
+                "请点击左下角账号卡片打开「交大账号与同步」更新个人信息。"
+            )
+        if notices:
+            win.warn("\n".join(notices))
+    except OSError as exc:
+        win.warn(exc)
+        if target_page is not None:
+            win.go(target_page)
+        return False
+    if target_page is not None:
+        win.go(target_page)
+    return True
+
+
 def manage(win, direct=False):
     m = win.model
-
-    def confirm(result):
-        diff = result["diff"]
-        meta = result["next"]["meta"]
-        old_term = m.term
-        new_term = scope_term(meta["scope"])
-        term_changed = new_term != old_term
-        if result["missing"]:
-            fields = "、".join(result["missing"])
-            question = (
-                f"学校返回「{result['received']}」\n未能识别{fields}。\n\n"
-                f"请核对学校页面，确认实际范围为「{meta['scope']}」吗？\n"
-                "不确定请选 No，保留原课程库。"
-            )
-            if (
-                QMessageBox.question(
-                    win,
-                    "核对选课范围",
-                    question,
-                    QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.No,
-                )
-                != QMessageBox.Yes
-            ):
-                win.go(4)
-                return
-        lines = [
-            meta["scope"],
-            f"{stamp(meta['capturedAt'])}  ·  {meta['classes']} 个教学班",
-            f"新增 {diff['added']}，移除 {diff['removed']}，变化 {diff['changed']}。",
-        ]
-        if term_changed:
-            lines.append(
-                f"\n规划学期将从「{term_full_label(old_term)}」切换为「{term_full_label(new_term)}」。"
-            )
-            if win.s["school"] and win.s["school"].get("term") != new_term:
-                lines.append(
-                    "已同步的旧学期个人课表将暂停避让，更新后请在「交大账号与同步」刷新个人信息。"
-                )
-        lines.append("\n应用到本机？")
-        summary = "\n".join(lines)
-        if QMessageBox.question(win, "确认更新", summary) != QMessageBox.Yes:
-            win.go(4)
-            return
-        try:
-            write_file(m.cache, dump(result["clean"]))
-            save_details(m, result["clean"]["courses"])
-            m.save_archive(result["next"]["courses"], new_term)
-            m.install(result["next"])
-            win.refresh_scope()
-            win.save()
-            notices = []
-            if any(k not in m.by_id for k in win.s["retained"]):
-                notices.append("部分在修课已不在课程库，请到修读记录核对。")
-            if m.academic.term_mismatch:
-                notices.append(
-                    f"已同步的个人课表属于 {term_full_label(m.academic.term)}，"
-                    f"与新学期（{term_full_label(m.term)}）不一致，已暂停按旧课表避让。"
-                    "请点击左下角账号卡片打开「交大账号与同步」更新个人信息。"
-                )
-            if notices:
-                win.warn("\n".join(notices))
-        except OSError as exc:
-            win.warn(exc)
-        win.go(4)
 
     def apply(fetch, *, official=False):
         win.saved.setText("正在读取并校验课程数据…")
@@ -209,7 +232,7 @@ def manage(win, direct=False):
                     "读取失败，已保留原课程。请检查网络或课程文件。"
                 ) from exc
 
-        win.run(load, confirm)
+        win.run(load, lambda result: apply_merged(win, result, official=official))
 
     if direct:
         school(win, apply)
@@ -258,6 +281,7 @@ def manage(win, direct=False):
             try:
                 m.cache.unlink(missing_ok=True)
                 m.install(m.bundled)
+                win.mark_catalog_synced()
                 win.refresh_scope()
                 d.accept()
                 win.save()

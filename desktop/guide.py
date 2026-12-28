@@ -5,8 +5,9 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout
 from shiboken6 import isValid
 
+from .design import apply_window_dwm
 from .model import ROOT
-from .ui import ACCENT, MUTE, box, button, dialog, label, row, scroll
+from .ui import ACCENT, MUTE, box, button, dialog, label, palette, row, scroll
 from .updater import APP_VERSION
 
 # Keep topic order aligned with Window.go so help opens at the current screen.
@@ -38,6 +39,7 @@ TOPICS = [
             "选择本学期通识课总门数。通用上限为 1 门核心课、2 门选修课，钱学森学院另有规定。下方会显示扣除在修课程后还能安排的核心/选修名额。",
             "勾选评价筛选后，平均分低于 3 分的课程会被排除，没有评分的课程仍可参与规划。",
             "有些课程的实践时间尚未排定。只有能自行确认时间时，才勾选允许此类课程。若此前排除过不想选的课，也可在此页一键恢复。",
+            "默认使用本地课程库。登录后可勾选自动同步，进入志愿页时尝试刷新，3 分钟内不重复。同步需要验证时，可点击「重试同步」打开学校窗口。",
         ),
         "已经选上 1 门核心课和 1 门选修课、还想再选 1 门时，把目标设为 3 门即可自动只推荐选修课。若目标等于在修门数，系统不会再推荐新志愿。",
     ),
@@ -108,6 +110,7 @@ class Guide(QDialog):
     def __init__(self, window):
         super().__init__(window)
         self.setWindowTitle("使用指南 · 西交通识选课规划")
+        apply_window_dwm(self, dark=palette().is_dark)
         area = window.screen().availableGeometry()
         self.resize(min(920, area.width() - 50), min(690, area.height() - 70))
         self.setMinimumSize(740, 510)

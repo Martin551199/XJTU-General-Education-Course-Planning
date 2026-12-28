@@ -3,11 +3,21 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+)
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 from shiboken6 import isValid
 
+from .design import MOTION, MOTION_CTRL, THEME
 from .ui import ACCENT
 
 CARD_STYLE = """
@@ -149,6 +159,7 @@ class TourOverlay(QWidget):
         self.on_finish = on_finish
         self.index = 0
         self.spot_rect = QRect()
+        self._display_spot = QRectF()
         self.card_rect = QRect()
         self.arrow_side = None
         self.arrow_tip = QPointF()
@@ -245,6 +256,7 @@ class TourOverlay(QWidget):
 
     def abort(self):
         """Hide the overlay without marking onboarding as completed."""
+        MOTION_CTRL.stop(self, "tour_spot")
         if self._active:
             self.win.removeEventFilter(self)
             self._active = False
@@ -261,16 +273,20 @@ class TourOverlay(QWidget):
     def prev_step(self):
         if self.index > 0:
             self.index -= 1
-            self._apply_step()
+            self._apply_step(animate=True)
 
     def next_step(self):
         if self.index + 1 < len(self.steps):
             self.index += 1
-            self._apply_step()
+            self._apply_step(animate=True)
         else:
             self.finish()
 
-    def _apply_step(self):
+    def _set_display_spot(self, rect):
+        self._display_spot = QRectF(rect)
+        self.update()
+
+    def _apply_step(self, *, animate: bool = False):
         step = self.steps[self.index]
         total = len(self.steps)
         final = self.index + 1 == total
@@ -287,7 +303,7 @@ class TourOverlay(QWidget):
             self.next_btn.style().unpolish(self.next_btn)
             self.next_btn.style().polish(self.next_btn)
         self.card.adjustSize()
-        self.reposition()
+        self.reposition(animate=animate)
 
     def _resolve_spot(self, step):
         rects = []
@@ -307,11 +323,12 @@ class TourOverlay(QWidget):
         bounds = self.rect().adjusted(4, 4, -4, -4)
         return merged.adjusted(-px, -py, px, py).intersected(bounds)
 
-    def reposition(self):
+    def reposition(self, *, animate: bool = False):
         if not self._active:
             return
         self.setGeometry(self.win.rect())
         step = self.steps[self.index]
+        prev_spot = QRectF(self._display_spot)
         self.spot_rect = self._resolve_spot(step)
         self.card.setFixedWidth(
             min(CARD_WIDTH, max(240, self.width() - 2 * OUTER_MARGIN))
@@ -334,6 +351,28 @@ class TourOverlay(QWidget):
                     h - card_h - ARROW_HEIGHT - SPOT_GAP - OUTER_MARGIN - 1,
                 )
             )
+
+        target_spot = QRectF(self.spot_rect)
+        if (
+            animate
+            and not prev_spot.isEmpty()
+            and not target_spot.isEmpty()
+            and self.isVisible()
+            and MOTION_CTRL.effective_mode() == "standard"
+        ):
+            MOTION_CTRL.animate_value(
+                self,
+                "tour_spot",
+                prev_spot,
+                target_spot,
+                MOTION.spotlight_ms,
+                self._set_display_spot,
+                easing=QEasingCurve.Type.InOutCubic,
+                essential=True,
+            )
+        else:
+            MOTION_CTRL.stop(self, "tour_spot")
+            self._display_spot = target_spot
 
         if self.spot_rect.isEmpty():
             x = (w - card_w) // 2
@@ -448,37 +487,45 @@ class TourOverlay(QWidget):
         return body.united(arrow)
 
     def paintEvent(self, _):
+        p = THEME.palette
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+
+        spot_f = (
+            self._display_spot
+            if not self._display_spot.isEmpty()
+            else QRectF(self.spot_rect)
+        )
 
         # Full-window dimmed backdrop with crisp spotlight cutout.
         mask = QPainterPath()
         mask.setFillRule(Qt.OddEvenFill)
         mask.addRect(QRectF(self.rect()))
-        if not self.spot_rect.isEmpty():
-            spot_f = QRectF(self.spot_rect)
+        if not spot_f.isEmpty():
             hole = QPainterPath()
-            hole.addRoundedRect(spot_f, SPOT_RADIUS, SPOT_RADIUS)
+            hole.addRoundedRect(spot_f, SPOT_RADIUS + 3, SPOT_RADIUS + 3)
             mask.addPath(hole)
-        painter.fillPath(mask, QColor(0, 0, 0, 148))
+        painter.fillPath(mask, QColor(0, 0, 0, p.tour_mask_alpha))
 
         # Crisp framing ring around the spotlight cutout.
-        if not self.spot_rect.isEmpty():
-            ring = QRectF(self.spot_rect).adjusted(-0.5, -0.5, 0.5, 0.5)
+        if not spot_f.isEmpty():
+            ring = spot_f.adjusted(-0.5, -0.5, 0.5, 0.5)
+            ring_color = QColor(p.tour_ring)
+            ring_color.setAlpha(230)
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor(255, 255, 255, 225), 2.0))
-            painter.drawRoundedRect(ring, SPOT_RADIUS + 1, SPOT_RADIUS + 1)
+            painter.setPen(QPen(ring_color, 2.0))
+            painter.drawRoundedRect(ring, SPOT_RADIUS + 4, SPOT_RADIUS + 4)
 
         # Floating dark popover bubble with seamless pointer triangle and soft shadow.
         if not self.card_rect.isEmpty():
             bubble = self._bubble_path()
-            for dy, alpha in ((6, 36), (3, 52)):
+            for dy, alpha in ((8, 34), (3, 48)):
                 painter.save()
                 painter.translate(0, dy)
                 painter.fillPath(bubble, QColor(0, 0, 0, alpha))
                 painter.restore()
-            painter.setBrush(QColor("#151515"))
-            painter.setPen(QPen(QColor("#303030"), 1.0))
+            painter.setBrush(QColor(p.tour_bg))
+            painter.setPen(QPen(QColor(p.tour_border), 1.0))
             painter.drawPath(bubble)
 
         painter.end()

@@ -159,9 +159,12 @@ def defaults():
         "excluded": [],
         "avoidNegative": True,
         "allowPractice": False,
+        "autoSyncCatalog": False,
         "tutorial": True,
         "tour": True,
         "skippedVersion": "",
+        "theme": "light",
+        "motion": "standard",
         "step": 0,
     }
 
@@ -289,12 +292,17 @@ class Model:
             raise ValueError("个人记录版本不兼容")
         out = defaults()
         for k, v in out.items():
-            if k in s and k != "curriculum":
+            if k in s and k not in ("curriculum", "theme", "motion", "autoSyncCatalog"):
                 if type(s[k]) is not type(v):
                     raise ValueError("个人记录格式错误")
                 out[k] = s[k]
         if s.get("curriculum") is not None:
             out["curriculum"] = self.engine("validate", s["curriculum"])
+        if s.get("theme") in ("light", "dark", "system"):
+            out["theme"] = s["theme"]
+        if s.get("motion") in ("standard", "reduced", "off"):
+            out["motion"] = s["motion"]
+        out["autoSyncCatalog"] = s.get("autoSyncCatalog") is True
         if 1 <= out["target"] <= 6:
             out["target"] = min(out["target"], MAX_TARGET)
         if (

@@ -3,17 +3,17 @@
 import queue
 import threading
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as BrowserError
-from playwright.sync_api import sync_playwright
 
 from companion import desktop_sync
 
 from .auth import COOKIE_URLS, CredentialStore, is_auth_page, try_auto_login
 from .personal import DEFAULT_TERM, earlier_terms, snapshot, term_label
+from .runtime import browser_driver
 
 HOME = "https://jwxt.xjtu.edu.cn/jwapp/sys/homeapp/index.do"
 
@@ -248,8 +248,9 @@ class Session:
             is_headless = False
             self.visible = False
 
+        pw = None
         try:
-            with sync_playwright() as pw:
+            with ExitStack() as drivers:
                 while not stopped.is_set():
                     try:
                         item = tasks.get(timeout=0.25)
@@ -264,10 +265,41 @@ class Session:
                                 drop_context()
                                 self.online = False
                                 events.put(("closed", None))
+                        if context is None and pw is not None:
+                            drivers.close()
+                            pw = None
                         continue
                     if item is None:
                         return
                     kind = item[0]
+                    if kind == "catalog" and item[1].get("cancelled"):
+                        desktop_sync.update(item[1], finished=True)
+                        continue
+                    if pw is None:
+                        try:
+                            pw = drivers.enter_context(
+                                browser_driver(self.auth.folder if self.auth else None)
+                            )
+                            drivers.callback(drop_context)
+                        except Exception:  # noqa: BLE001 - report driver startup failure to both callers
+                            message = (
+                                "同步组件启动失败，请检查便携包完整性及本机可用空间。"
+                            )
+                            if kind == "catalog":
+                                desktop_sync.update(
+                                    item[1],
+                                    state="error",
+                                    message=message,
+                                    finished=True,
+                                )
+                            else:
+                                events.put(("error", message))
+                            continue
+                    if stopped.is_set():
+                        return
+                    if kind == "catalog" and item[1].get("cancelled"):
+                        desktop_sync.update(item[1], finished=True)
+                        continue
                     creds = self.auth.load() if self.auth is not None else None
                     can_headless = (
                         context is None
@@ -337,6 +369,11 @@ class Session:
                                 )
                     elif kind == "catalog":
                         _, job = item
+                        if job.get("silent") and not (can_headless or self.online):
+                            desktop_sync.update(
+                                job, state="needs_interactive", finished=True
+                            )
+                            continue
 
                         def auth_cb(p, tried, waiting=False, creds=creds):
                             return try_auto_login(
@@ -353,6 +390,10 @@ class Session:
                                     pw, headless=is_headless
                                 )
                                 self.visible = not is_headless
+                            if job.get("cancelled") or stopped.is_set():
+                                if not self.online:
+                                    drop_context()
+                                continue
                             desktop_sync.run_browser_tasks(
                                 job,
                                 shared_context=context,
@@ -363,10 +404,13 @@ class Session:
                                 is_headless
                                 and job.get("state") == "needs_interactive"
                                 and not job.get("cancelled")
+                                and not stopped.is_set()
+                                and not job.get("silent")
                             ):
                                 tried = bool(job.get("auth_failed"))
                                 drop_context()
-                                time.sleep(0.25)
+                                if stopped.wait(0.25) or job.get("cancelled"):
+                                    continue
                                 is_headless = False
                                 browser, context, page = self._launch(
                                     pw, headless=False
@@ -380,13 +424,15 @@ class Session:
                                     already_attempted=tried,
                                 )
                             self._save_cookies(context)
-                            if is_headless:
+                            if is_headless or (
+                                not self.online and job.get("state") != "done"
+                            ):
                                 drop_context()
                                 self.online = False
                             elif job.get("state") == "done":
                                 self.online = True
                         except Exception:  # noqa: BLE001
-                            if is_headless:
+                            if is_headless or not self.online:
                                 drop_context()
                             if job.get("state") != "done":
                                 desktop_sync.update(
@@ -397,6 +443,5 @@ class Session:
                         finally:
                             desktop_sync.update(job, finished=True)
         finally:
-            drop_context()
             self.online = False
             events.put(("closed", None))

@@ -31,14 +31,14 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QMessageBox,
-    QProgressBar,
     QTextEdit,
     QVBoxLayout,
 )
 
-from .ui import ACCENT, MUTE, box, button, combo, label, muted, row
+from .design import AnimatedProgressBar, apply_window_dwm
+from .ui import ACCENT, MUTE, box, button, combo, label, muted, palette, row
 
-APP_VERSION = "2.2.4"
+APP_VERSION = "2.3.0"
 REPO = "Martin551199/XJTU-General-Education-Course-Planning"
 RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_LATEST_WEB = f"https://github.com/{REPO}/releases/latest"
@@ -1170,6 +1170,7 @@ class UpdateDialog(QDialog):
         self.setWindowTitle("发现新版本 · 西交通识选课规划")
         self.resize(590, 480)
         self.setMinimumSize(500, 390)
+        apply_window_dwm(self, dark=palette().is_dark)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(13)
@@ -1237,8 +1238,7 @@ class UpdateDialog(QDialog):
 
         self.progress_box, p_layout = box(gap=6)
         self.status_label = label("", 13, MUTE, wrap=True)
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
+        self.progress = AnimatedProgressBar(accent_color=palette().accent, height=6)
         self.progress.setRange(0, 100)
         p_layout.addWidget(self.status_label)
         p_layout.addWidget(self.progress)

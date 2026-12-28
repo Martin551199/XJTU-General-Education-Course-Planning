@@ -1,26 +1,60 @@
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import QButtonGroup, QToolTip, QWidget
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QToolTip, QWidget
 
+from .design import LIGHT_PALETTE, MOTION, MOTION_CTRL, THEME
 from .personal import norm
-from .ui import MUTE, box, button, label, row
+from .ui import MUTE, box, button, label, palette, row
+from .ui import tooltip_text as plain_tooltip
 
 DAYS = "一二三四五六日"
 
-# (background, text, left accent bar)
+# Backwards-compatible light-theme style tables (live paint uses THEME.palette.schedule).
 COURSE_STYLES = {
-    "general": ("#cfe4f7", "#0c3a63", "#1565a8"),
-    "required": ("#d5d5d5", "#141414", "#3d3d3d"),
-    "other": ("#e5e5e5", "#383838", "#8e8e8e"),
+    "general": LIGHT_PALETTE.schedule.general,
+    "required": LIGHT_PALETTE.schedule.required,
+    "other": LIGHT_PALETTE.schedule.other,
 }
-# (background, text, left accent bar, fine diagonal hatch color)
 PARTIAL_COURSE_STYLES = {
-    "general": ("#e6f2fc", "#154975", "#5a96cb", "#b8d5ef"),
-    "required": ("#e7e7e7", "#262626", "#6b6b6b", "#c0c0c0"),
-    "other": ("#efefef", "#444444", "#a8a8a8", "#cfcfcf"),
+    "general": LIGHT_PALETTE.schedule.partial_general,
+    "required": LIGHT_PALETTE.schedule.partial_required,
+    "other": LIGHT_PALETTE.schedule.partial_other,
 }
 _CATEGORY_PRIORITY = {"general": 0, "required": 1, "other": 2}
 _LAB_LOCATION_TOKENS = ("实验室", "实验中心", "实验楼", "实验机房")
+_FONT_CACHE: dict[tuple[int, bool], tuple[QFont, QFontMetrics]] = {}
+
+
+def _font_metrics(size: int, bold: bool = False):
+    key = (size, bold)
+    cached = _FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    font = QFont("Microsoft YaHei UI")
+    font.setPixelSize(size)
+    font.setBold(bold)
+    pair = (font, QFontMetrics(font))
+    _FONT_CACHE[key] = pair
+    return pair
+
+
+def _sched():
+    return THEME.palette.schedule
+
+
+def _course_style(category: str, *, partial: bool = False):
+    sp = _sched()
+    if partial:
+        return {
+            "general": sp.partial_general,
+            "required": sp.partial_required,
+            "other": sp.partial_other,
+        }[category]
+    return {
+        "general": sp.general,
+        "required": sp.required,
+        "other": sp.other,
+    }[category]
 
 
 def is_lab_session(session):
@@ -160,37 +194,28 @@ def _fit_course_lines(names, rect):
     max_w = max(8, int(rect.width()))
     max_h = rect.height()
 
-    def make_font(size, bold=False):
-        font = QFont("Microsoft YaHei UI")
-        font.setPixelSize(size)
-        font.setBold(bold)
-        return font
-
     if len(names) == 1:
         name = names[0]
         for size in (12, 11) if max_h >= 27 else (11,):
-            font = make_font(size)
-            fm = QFontMetrics(font)
+            font, fm = _font_metrics(size)
             if fm.horizontalAdvance(name) <= max_w:
                 return font, [name]
         if max_h >= 29:
             size = 11 if max_h >= 34 else 10
-            font = make_font(size)
-            return font, _wrap_two_lines(QFontMetrics(font), name, max_w)
-        font = make_font(11 if max_h >= 21 else 10)
-        return font, [QFontMetrics(font).elidedText(name, Qt.ElideRight, max_w)]
+            font, fm = _font_metrics(size)
+            return font, _wrap_two_lines(fm, name, max_w)
+        font, fm = _font_metrics(11 if max_h >= 21 else 10)
+        return font, [fm.elidedText(name, Qt.ElideRight, max_w)]
 
     if max_h >= 29:
         size = 11 if max_h >= 34 else 10
-        font = make_font(size)
-        fm = QFontMetrics(font)
+        font, fm = _font_metrics(size)
         second = names[1] if len(names) == 2 else f"{names[1]} +{len(names) - 2}"
         return font, [
             fm.elidedText(names[0], Qt.ElideRight, max_w),
             fm.elidedText(second, Qt.ElideRight, max_w),
         ]
-    font = make_font(10)
-    fm = QFontMetrics(font)
+    font, fm = _font_metrics(10)
     suffix = f" +{len(names) - 1}"
     avail = max(8, max_w - fm.horizontalAdvance(suffix))
     return font, [fm.elidedText(names[0], Qt.ElideRight, avail) + suffix]
@@ -200,11 +225,15 @@ class Swatch(QWidget):
     def __init__(self, bg, bar=None, stripes=None):
         super().__init__()
         self.bg, self.bar, self.stripes = bg, bar, stripes
-        self.setFixedSize(14, 12)
+        self.setFixedSize(16, 12)
 
     def paintEvent(self, _):
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
         rect = QRectF(0, 0, self.width(), self.height())
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 3, 3)
+        painter.setClipPath(clip)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(self.bg))
         painter.drawRect(rect)
@@ -212,47 +241,72 @@ class Swatch(QWidget):
             painter.setBrush(QColor(self.bar))
             painter.drawRect(QRectF(0, 0, 3, self.height()))
         if self.stripes:
-            painter.save()
-            painter.setClipRect(rect)
-            painter.setPen(QPen(QColor(self.stripes), 2))
+            painter.setPen(QPen(QColor(self.stripes), 1.6))
             for x in range(0, self.width() + self.height(), 6):
                 painter.drawLine(x, 0, x - self.height(), self.height())
-            painter.restore()
         painter.end()
 
 
-def legend_item(text, bg, bar=None, stripes=None, color="#333333"):
-    return row(Swatch(bg, bar, stripes), label(text, 13, color), gap=5)
+def legend_item(text, bg, bar=None, stripes=None, color=None):
+    return row(
+        Swatch(bg, bar, stripes),
+        label(text, 12, color or palette().text_secondary),
+        gap=5,
+    )
 
 
 def legend_widgets(grid, *, include_preview=False):
+    sp = _sched()
+    p = palette()
     items = []
     if include_preview:
-        items.append(legend_item("志愿", "#171717", color="#151515"))
-    items.append(legend_item("忙时", "#f9dfdd", color="#ae1b12"))
+        items.append(legend_item("志愿", sp.preview_bg, color=p.text_primary))
+    items.append(legend_item("忙时", sp.busy_bg, color=sp.busy_fg))
     if not include_preview:
         items.append(
-            legend_item("部分周", "#f9dfdd", stripes="#f0bdb9", color="#ae1b12")
+            legend_item("部分周", sp.busy_bg, stripes=sp.busy_stripe, color=sp.busy_fg)
         )
     if grid.school:
         if "required" in grid.categories or not grid.categories:
-            bg, _, bar = COURSE_STYLES["required"]
+            bg, fg, bar = sp.required
             required_label = "必修" if grid.has_explicit_nature else "必修 / 课表"
-            items.append(legend_item(required_label, bg, bar, color="#191919"))
+            items.append(legend_item(required_label, bg, bar, color=fg))
         if "general" in grid.categories or not include_preview:
-            bg, _, bar = COURSE_STYLES["general"]
-            items.append(legend_item("通识", bg, bar, color="#0c3a63"))
+            bg, fg, bar = sp.general
+            items.append(legend_item("通识", bg, bar, color=fg))
         if "other" in grid.categories:
-            bg, _, bar = COURSE_STYLES["other"]
-            items.append(legend_item("其他", bg, bar, color="#555555"))
+            bg, fg, bar = sp.other
+            items.append(legend_item("其他", bg, bar, color=fg))
     elif grid.fixed or not include_preview:
-        bg, _, bar = COURSE_STYLES["general"]
-        items.append(legend_item("在修通识", bg, bar, color="#0c3a63"))
+        bg, fg, bar = sp.general
+        items.append(legend_item("在修通识", bg, bar, color=fg))
     return items
 
 
+class Legend(QWidget):
+    def __init__(self, grid, include_preview):
+        super().__init__()
+        self.grid = grid
+        self.include_preview = include_preview
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(11)
+        self.refresh()
+        THEME.changed.connect(self.refresh)
+
+    def refresh(self):
+        layout = self.layout()
+        while layout.count():
+            old = layout.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        for item in legend_widgets(self.grid, include_preview=self.include_preview):
+            layout.addWidget(item)
+            item.show()
+
+
 def legend_row(grid, *, include_preview=False):
-    return row(*legend_widgets(grid, include_preview=include_preview), gap=11)
+    return Legend(grid, include_preview)
 
 
 class Grid(QWidget):
@@ -290,6 +344,8 @@ class Grid(QWidget):
         self.history = []
         self.cursor_cell = (1, 1)
         self.anchor = self.hover = None
+        self._flash_cells: set[tuple[int, int]] = set()
+        self._flash_alpha = 0.0
         self.setMouseTracking(True)
         self.setMinimumSize(550, 332)
         self.setAccessibleName("每周课表，方向键移动，空格切换忙时")
@@ -340,19 +396,22 @@ class Grid(QWidget):
         return sorted((tuple(v) for v in merged.values()), key=lambda item: item[3][0])
 
     def cell_state(self, day, period):
+        sp = _sched()
         keys = self.keys(day, period)
         busy = keys & self.busy
         fixed_keys = keys & self.fixed.keys()
         picks = [
             str(i + 1) for i, c in enumerate(self.preview or []) if keys & c.keys()
         ]
-        bg, fg, bar = ("#f3f3f3" if day < 6 else "#eaeaea"), MUTE, None
+        bg = sp.empty_weekday if day < 6 else sp.empty_weekend
+        fg = palette().text_secondary
+        bar = None
         partial = False
         if picks:
             return {
                 "kind": "preview",
-                "bg": "#171717",
-                "fg": "white",
+                "bg": sp.preview_bg,
+                "fg": sp.preview_fg,
                 "bar": None,
                 "stripe": None,
                 "label": "志愿" + "/".join(picks),
@@ -362,8 +421,8 @@ class Grid(QWidget):
         if fixed_keys and (busy & fixed_keys):
             return {
                 "kind": "conflict",
-                "bg": "#b51c13",
-                "fg": "#ffffff",
+                "bg": sp.conflict_bg,
+                "fg": sp.conflict_fg,
                 "bar": None,
                 "stripe": None,
                 "label": "请核对",
@@ -378,9 +437,9 @@ class Grid(QWidget):
             covered = {w for item in courses for w in item[3]}
             partial = len(covered) < len(self.weeks)
             if partial:
-                bg, fg, bar, stripe = PARTIAL_COURSE_STYLES[category]
+                bg, fg, bar, stripe = _course_style(category, partial=True)
             else:
-                bg, fg, bar = COURSE_STYLES[category]
+                bg, fg, bar = _course_style(category, partial=False)
                 stripe = None
             return {
                 "kind": category,
@@ -396,10 +455,10 @@ class Grid(QWidget):
             partial = len(busy) < len(keys)
             return {
                 "kind": "busy",
-                "bg": "#f9dfdd",
-                "fg": "#ae1b12",
+                "bg": sp.busy_bg,
+                "fg": sp.busy_fg,
                 "bar": None,
-                "stripe": "#f0bdb9" if partial else None,
+                "stripe": sp.busy_stripe if partial else None,
                 "label": "部分" if partial else "忙",
                 "names": [],
                 "partial": partial,
@@ -438,14 +497,14 @@ class Grid(QWidget):
                     return d, p
 
     def paintEvent(self, _):
+        sp = _sched()
+        p_theme = palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        def text(rect, s, color=MUTE, bold=False, size=13):
-            painter.setPen(QColor(color))
-            font = QFont("Microsoft YaHei UI")
-            font.setPixelSize(size)
-            font.setBold(bold)
+        def text(rect, s, color=None, bold=False, size=13):
+            painter.setPen(QColor(color or p_theme.text_secondary))
+            font, _ = _font_metrics(size, bold)
             painter.setFont(font)
             painter.drawText(rect, Qt.AlignCenter, s)
 
@@ -454,15 +513,15 @@ class Grid(QWidget):
             a, b = self.cell(1, 1 + i * 4), self.cell(1, 4 + i * 4)
             block = QRectF(0, a.top(), 31, b.bottom() - a.top())
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#ebebeb"))
-            painter.drawRect(block)
-            text(block, name, "#333333", True)
+            painter.setBrush(QColor(sp.period_band_bg))
+            painter.drawRoundedRect(block, 6, 6)
+            text(block, name, sp.period_band_text, True)
         for d in range(1, 8):
             r = self.cell(d, 1)
             text(
                 QRectF(r.left(), 0, r.width(), 29),
                 "周" + DAYS[d - 1],
-                MUTE if d > 5 else "#111111",
+                sp.weekend_header if d > 5 else sp.header_text,
                 True,
                 14,
             )
@@ -474,23 +533,23 @@ class Grid(QWidget):
                 focused = (d, p) == self.hover or (
                     self.hasFocus() and (d, p) == self.cursor_cell
                 )
+                radius = 5.0 if r.height() >= 22 else 4.0
+                clip = QPainterPath()
+                clip.addRoundedRect(r, radius, radius)
+                painter.save()
+                painter.setClipPath(clip)
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QColor(info["bg"]))
                 painter.drawRect(r)
                 if info["bar"]:
                     painter.setBrush(QColor(info["bar"]))
-                    painter.drawRect(QRectF(r.left(), r.top(), 3, r.height()))
+                    painter.drawRect(QRectF(r.left(), r.top(), 3.2, r.height()))
                 if info["stripe"]:
-                    painter.save()
                     if info["kind"] == "busy":
-                        painter.setClipRect(r.adjusted(3, 2, -3, -2))
-                        painter.setPen(QPen(QColor(info["stripe"]), 3))
+                        painter.setPen(QPen(QColor(info["stripe"]), 2.8))
                         step = 10
                     else:
-                        painter.setClipRect(
-                            r.adjusted(3 if info["bar"] else 1, 1, -1, -1)
-                        )
-                        painter.setPen(QPen(QColor(info["stripe"]), 1.2))
+                        painter.setPen(QPen(QColor(info["stripe"]), 1.15))
                         step = 7
                     for x in range(
                         int(r.left()), int(r.right() + r.height()) + step, step
@@ -499,7 +558,19 @@ class Grid(QWidget):
                             QPointF(x, r.top()),
                             QPointF(x - r.height(), r.bottom()),
                         )
-                    painter.restore()
+                if self._flash_alpha > 0.01 and (d, p) in self._flash_cells:
+                    glow = QColor(sp.hover_ring)
+                    glow.setAlphaF(0.22 * self._flash_alpha)
+                    painter.setPen(Qt.NoPen)
+                    painter.setBrush(glow)
+                    painter.drawRect(r)
+                painter.restore()
+                if info["kind"] == "empty":
+                    painter.setPen(QPen(QColor(sp.empty_border), 1.0))
+                    painter.setBrush(Qt.NoBrush)
+                    painter.drawRoundedRect(
+                        r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius
+                    )
                 if info["names"]:
                     inner = r.adjusted(5 if info["bar"] else 3, 1, -3, -1)
                     font, lines = _fit_course_lines(info["names"], inner)
@@ -515,10 +586,39 @@ class Grid(QWidget):
                         12 if r.height() >= 22 else 11,
                     )
                 if focused:
-                    painter.setPen(QPen(QColor("#d52318"), 1.6))
+                    painter.setPen(QPen(QColor(sp.hover_ring), 1.7))
                     painter.setBrush(Qt.NoBrush)
-                    painter.drawRect(r)
+                    painter.drawRoundedRect(
+                        r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius
+                    )
         painter.end()
+
+    def _pulse_cells(self, cells: set[tuple[int, int]]):
+        if not cells or not self.isVisible() or not MOTION_CTRL.enabled():
+            self._flash_cells.clear()
+            self._flash_alpha = 0.0
+            return
+        self._flash_cells = cells
+
+        def step(val: float):
+            self._flash_alpha = float(val)
+            self.update()
+
+        def done():
+            self._flash_cells.clear()
+            self._flash_alpha = 0.0
+            self.update()
+
+        MOTION_CTRL.animate_value(
+            self,
+            "grid_flash",
+            1.0,
+            0.0,
+            MOTION.grid_feedback_ms,
+            step,
+            essential=False,
+            on_finished=done,
+        )
 
     def start(self, cell):
         self.anchor = self.cursor_cell = cell
@@ -541,8 +641,15 @@ class Grid(QWidget):
     def commit(self):
         self.anchor = None
         if self.original != self.busy:
+            delta = self.original ^ self.busy
+            touched = {
+                (int(parts[1]), int(parts[2]))
+                for k in delta
+                if len(parts := k.split("-")) == 3
+            }
             self.history = self.history[-29:] + [self.original]
             self.changed.emit()
+            self._pulse_cells(touched)
         self.update()
 
     def clear(self):
@@ -571,7 +678,7 @@ class Grid(QWidget):
         if cell and self.anchor:
             self.drag(cell)
         elif cell:
-            self.setToolTip(self.tooltip_text(*cell))
+            self.setToolTip(plain_tooltip(self.tooltip_text(*cell)))
 
     def leaveEvent(self, _):
         self.hover = None

@@ -432,6 +432,18 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(t.rowCount(), 379)
         field.setText("CORE100101")
         self.assertEqual(t.rowCount(), 1)
+        with patch.object(self.m, "apply_remote_reviews", return_value=(1, 1)) as sync:
+
+            def apply(_payload):
+                self.m.review_revision += 1
+                return (1, 1)
+
+            sync.side_effect = apply
+            self.win._reviews_queue.put(("ok", {}, False))
+            self.win._poll_reviews()
+        self.assertIs(self.win.content.findChild(QLineEdit), field)
+        self.assertEqual(field.text(), "CORE100101")
+        self.assertEqual(t.rowCount(), 1)
         self.win.go(1)
 
         def confirm():
@@ -446,6 +458,29 @@ class NativeTests(unittest.TestCase):
             self.m.add(self.m.courses[0], True)
         self.click("移除")
         self.assertFalse(self.m.state["completed"])
+
+    def test_many_exclusions_stay_within_small_plan_window(self):
+        from PySide6.QtWidgets import QScrollArea
+
+        self.m.state["excluded"] = [
+            {"name": "一门非常非常长的通识课程名称" + str(i), "code": f"TEST{i}"}
+            for i in range(30)
+        ]
+        self.win.go(3)
+        limit = time.monotonic() + 15
+        while self.win.pending and time.monotonic() < limit:
+            QTest.qWait(30)
+        self.app.processEvents()
+        self.assertTrue(self.win.result["plans"])
+        tags = next(
+            s
+            for s in self.win.content.findChildren(QScrollArea)
+            if s.findChild(QPushButton, "chip")
+        )
+        self.assertGreater(tags.verticalScrollBar().maximum(), 0)
+        self.assertEqual(tags.horizontalScrollBar().maximum(), 0)
+        self.assertLessEqual(self.win.minimumSizeHint().height(), 680)
+        self.assertLessEqual(self.win.minimumSizeHint().width(), 960)
 
     def test_invalid_and_conflicting_retained(self):
         self.m.add(self.m.courses[0], True)
@@ -1135,6 +1170,203 @@ class NativeTests(unittest.TestCase):
         self.assertIn("必修 / 课表", legend_texts)
         self.assertIn("通识", legend_texts)
         self.assertNotIn("其他", legend_texts)
+
+    def test_catalog_refresh_requires_opt_in_session_and_confirmation(self):
+        from PySide6.QtWidgets import QCheckBox, QMessageBox
+
+        from desktop.sync import apply_merged
+
+        self.win.session.online = True
+        self.assertFalse(self.win._should_auto_sync_catalog())
+        self.win.go(2)
+        check = next(
+            b
+            for b in self.win.content.findChildren(QCheckBox)
+            if "自动同步课程库" in b.text()
+        )
+        check.click()
+        self.assertTrue(Model(self.tmp.name).state["autoSyncCatalog"])
+        self.assertTrue(self.win._should_auto_sync_catalog())
+        self.win.session.online = False
+        self.assertFalse(self.win._should_auto_sync_catalog())
+        payload = {
+            "next": self.m.data,
+            "missing": [],
+            "clean": {},
+            "diff": {"added": 0, "removed": 4, "changed": 0},
+        }
+        with (
+            patch(
+                "desktop.sync.QMessageBox.question", return_value=QMessageBox.No
+            ) as confirm,
+            patch.object(self.win, "go") as go,
+        ):
+            self.assertFalse(
+                apply_merged(self.win, payload, official=True, target_page=3)
+            )
+            confirm.assert_called_once()
+            go.assert_called_once_with(3)
+        self.assertFalse(self.m.cache.exists())
+
+    def test_plans_auto_sync_progress_panels_and_prominent_preview(self):
+        import threading
+
+        from PySide6.QtWidgets import QMessageBox, QScrollArea
+
+        from companion import desktop_sync
+
+        sample_course = dict(self.m.data["courses"][0])
+        sample_course["capacity"] = 88
+        sample_course["enrolled"] = 10
+        sample_course["full"] = False
+        fresh_payload = {
+            "courses": [sample_course, *self.m.data["courses"][1:]],
+            "format": "xjtu-general-sync",
+            "source": "https://xkfw.xjtu.edu.cn",
+            "version": 1,
+            "complete": True,
+            "scope": self.m.data["meta"]["scope"],
+            "startedAt": "2026-12-28T10:30:00Z",
+            "capturedAt": "2026-12-28T10:31:00Z",
+            "pages": max(c.get("sourcePage", 1) for c in self.m.data["courses"]),
+            "total": len(self.m.data["courses"]),
+        }
+
+        calls = []
+
+        def fake_submit_ok(job):
+            self.assertTrue(job["silent"])
+            calls.append("ok")
+
+            def worker():
+                desktop_sync.update(
+                    job,
+                    state="done",
+                    message="课程读取完成",
+                    payload=fresh_payload,
+                    finished=True,
+                )
+
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            return t
+
+        self.win.s["autoSyncCatalog"] = True
+        self.win.session.online = True
+        with (
+            patch.object(self.win.session, "submit_catalog", fake_submit_ok),
+            patch(
+                "desktop.sync.QMessageBox.question", return_value=QMessageBox.Yes
+            ) as confirm,
+        ):
+            self.win.go(3)
+            limit = time.monotonic() + 20
+            while (
+                self.win._active_catalog_sync is not None
+                or self.win.pending
+                or self.win.result is None
+            ) and time.monotonic() < limit:
+                QTest.qWait(40)
+                self.app.processEvents()
+
+        confirm.assert_called_once()
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.win.result and self.win.result["plans"])
+        self.assertEqual(self.m.by_id[sample_course["id"]]["capacity"], 88)
+        self.assertIn("已从交大同步课程库", self.win._catalog_sync_banner)
+
+        # Returning to page 3 within cooldown does not re-trigger auto-sync.
+        with patch.object(self.win.session, "submit_catalog", fake_submit_ok):
+            self.win.go(0)
+            self.win.go(3)
+            self.app.processEvents()
+        self.assertEqual(len(calls), 1)
+
+        # Prominent "预览课表" button stays outside the scroll area with solid "add" styling.
+        preview_btn = next(
+            b
+            for b in self.win.content.findChildren(QPushButton)
+            if b.text().strip() == "预览课表"
+        )
+        self.assertEqual(preview_btn.objectName(), "add")
+        scroll_area = self.win.content.findChild(QScrollArea)
+        self.assertIsNotNone(scroll_area)
+        self.assertNotIn(preview_btn, scroll_area.findChildren(QPushButton))
+
+        # "预计修读进展" mirrors the structured "学分进度" panels with explicit categories & modules.
+        panels = {
+            panel.accessibleName(): {
+                bar.accessibleName(): bar.parentWidget().findChildren(QLabel)[-1].text()
+                for bar in panel.findChildren(QProgressBar)
+            }
+            for panel in scroll_area.findChildren(QFrame, "progress")
+            if panel.accessibleName()
+        }
+        self.assertEqual(list(panels), ["通识课类别", "课程板块", "创新创业"])
+        self.assertIn("→", panels["通识课类别"]["通识总学分"])
+        self.assertEqual(list(panels["课程板块"]), ["覆盖板块", *self.m.modules])
+        planned_modules = {c["module"] for c in self.win.plan["courses"]}
+        for mod in planned_modules:
+            self.assertIn("→", panels["课程板块"][mod])
+
+        # Manual skip button cancels in-flight sync and immediately generates plans.
+        blocker = threading.Event()
+        cancelled_jobs = []
+
+        def fake_submit_slow(job):
+            cancelled_jobs.append(job)
+            t = threading.Thread(target=lambda: blocker.wait(3), daemon=True)
+            t.start()
+            return t
+
+        with patch.object(self.win.session, "submit_catalog", fake_submit_slow):
+            self.win.trigger_plan_sync()
+            self.app.processEvents()
+            self.assertFalse(self.win.next.isEnabled())
+            self.click("跳过同步，使用当前课程库")
+            blocker.set()
+            limit = time.monotonic() + 20
+            while (
+                self.win.pending or self.win.result is None
+            ) and time.monotonic() < limit:
+                QTest.qWait(40)
+                self.app.processEvents()
+        self.assertTrue(cancelled_jobs[0]["cancelled"])
+        self.assertFalse(cancelled_jobs[0]["silent"])
+        self.assertTrue(self.win.account.isEnabled())
+        self.assertTrue(self.win.result and self.win.result["plans"])
+        self.assertTrue(self.win.next.isEnabled())
+
+        # Sync error falls back gracefully with a retry banner and still computes plans.
+        def fake_submit_fail(job):
+            def worker():
+                desktop_sync.update(
+                    job, state="error", message="网络超时", finished=True
+                )
+
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            return t
+
+        with patch.object(self.win.session, "submit_catalog", fake_submit_fail):
+            self.win.trigger_plan_sync()
+            limit = time.monotonic() + 20
+            while (
+                self.win._active_catalog_sync is not None
+                or self.win.pending
+                or self.win.result is None
+            ) and time.monotonic() < limit:
+                QTest.qWait(40)
+                self.app.processEvents()
+        self.assertTrue(self.win._catalog_sync_error)
+        self.assertIn("网络超时", self.win._catalog_sync_banner)
+        self.assertTrue(self.win.result and self.win.result["plans"])
+        self.assertTrue(
+            any(
+                b.text().strip() == "重试同步"
+                for b in self.win.content.findChildren(QPushButton)
+            )
+        )
 
     def test_plan_snippet_ignores_requests_for_reviews(self):
         from desktop.pages import _review_snippet

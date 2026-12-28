@@ -5,39 +5,60 @@ import queue
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QSize, Qt, QTimer
+from PySide6.QtCore import QLockFile, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QHBoxLayout,
     QMainWindow,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QVBoxLayout,
 )
+from shiboken6 import isValid
 
+from companion import desktop_sync
 from desktop import pages
 from desktop.account import Account
+from desktop.design import (
+    MOTION_CTRL,
+    MOTION_LABELS,
+    MOTION_MODES,
+    THEME,
+    THEME_LABELS,
+    THEME_MODES,
+    AnimatedProgressBar,
+    NavIndicator,
+    ProgressRing,
+    ToastHost,
+    TransitionHost,
+    apply_window_dwm,
+)
 from desktop.guide import Guide
 from desktop.jwxt import Session
-from desktop.model import MAX_TARGET, ROOT, Model
+from desktop.model import MAX_TARGET, ROOT, Model, stamp
 from desktop.personal import scope_badge
 from desktop.reviews import fetch_community_reviews
+from desktop.runtime import clean_runtime
 from desktop.schedule import schedule
 from desktop.tour import TourOverlay
 from desktop.ui import (
     ACCENT,
     INK,
     MUTE,
-    STYLE,
     box,
     button,
+    dialog,
     icon,
     label,
+    muted,
     number,
+    palette,
+    retheme_tree,
     row,
     svg,
 )
@@ -103,9 +124,13 @@ class AccountCard(QPushButton):
         outer.addLayout(text, 1)
 
     def update_info(self, title, meta, *, active=False, tooltip=""):
+        self._last_active = active
+        p = palette()
         self.title.setText(title)
         self.meta.setText(meta)
-        self.avatar.setPixmap(icon("user", ACCENT if active else INK).pixmap(20, 20))
+        self.avatar.setPixmap(
+            icon("user", p.accent if active else p.text_secondary).pixmap(20, 20)
+        )
         self.setAccessibleName(f"{title}，{meta}")
         self.setToolTip(tooltip)
         flag = "true" if active else "false"
@@ -114,6 +139,13 @@ class AccountCard(QPushButton):
             self.style().unpolish(self)
             self.style().polish(self)
 
+    def refresh_icon(self):
+        p = palette()
+        active = getattr(self, "_last_active", False)
+        self.avatar.setPixmap(
+            icon("user", p.accent if active else p.text_secondary).pixmap(20, 20)
+        )
+
 
 class Window(QMainWindow):
     def __init__(self, model):
@@ -121,6 +153,8 @@ class Window(QMainWindow):
         self.model = model
         self.session = Session(model.auth)
         self.s = model.state
+        THEME.set_mode(self.s.get("theme", "light"), apply_app=True)
+        MOTION_CTRL.set_mode(self.s.get("motion", "standard"))
         self.page = -1
         self.result = None
         self.selected_plan = 0
@@ -133,52 +167,58 @@ class Window(QMainWindow):
         main, layout = box(False, 0)
         main.setObjectName("main")
         self.setCentralWidget(main)
-        rail, l = box(gap=5, pad=(18, 26, 18, 22), kind="rail")
-        rail.setFixedWidth(216)
-        layout.addWidget(rail)
+        self.rail, l = box(gap=4, pad=(16, 22, 16, 18), kind="rail")
+        self.rail.setFixedWidth(220)
+        layout.addWidget(self.rail)
         logo = label("")
-        logo.setPixmap(svg((ROOT / "desktop/logo.svg").read_text("utf8"), 42, 42))
-        name, n = box(gap=3)
-        n.addWidget(label("通识选课规划", 18, INK, True))
+        logo.setPixmap(svg((ROOT / "desktop/logo.svg").read_text("utf8"), 38, 38))
+        name, n = box(gap=2)
+        n.addWidget(label("通识选课规划", 17, INK, True))
         n.addWidget(label("西安交通大学", 12, MUTE))
-        l.addWidget(row(logo, name, None))
-        l.addSpacing(18)
+        l.addWidget(row(logo, name, None, gap=10))
+        l.addSpacing(14)
         self.nav = []
         for i, title in enumerate(STEPS + TOOLS):
             if i in (0, 4):
                 if i:
-                    l.addSpacing(10)
-                    l.addWidget(box(kind="line")[0])
                     l.addSpacing(8)
+                    l.addWidget(box(kind="line")[0])
+                    l.addSpacing(6)
                 l.addWidget(
-                    label("本学期规划" if not i else "常用工具", 13, MUTE, True)
+                    label("本学期规划" if not i else "常用工具", 12, MUTE, True)
                 )
-            b = button("   " + title, lambda i=i: self.go(i), "nav")
+            b = button("  " + title, lambda i=i: self.go(i), "nav")
             b.setCheckable(True)
-            b.setIconSize(QSize(22, 22))
+            b.setIconSize(QSize(20, 20))
             self.nav.append(b)
             l.addWidget(b)
+        self.nav_indicator = NavIndicator(self.rail)
         l.addStretch()
-        l.addWidget(box(kind="rule")[0])
-        l.addWidget(label("已修学分", 13, MUTE, True))
-        self.credit = label("", 26, INK, True)
-        self.meter = QProgressBar()
-        self.meter.setTextVisible(False)
-        l.addWidget(self.credit)
-        l.addSpacing(3)
-        l.addWidget(self.meter)
-        l.addSpacing(14)
+        credit_card, cl = box(gap=6, pad=(12, 10, 12, 10), kind="quiet")
+        self.credit_ring = ProgressRing(size=38, thickness=4, show_percent=False)
+        self.credit = label("", 20, INK, True)
+        credit_meta, cml = box(gap=1)
+        cml.addWidget(label("已修通识学分", 12, MUTE, True))
+        cml.addWidget(self.credit)
+        cl.addWidget(row((credit_meta, 1), self.credit_ring, gap=8))
+        self.meter = AnimatedProgressBar(accent_color=palette().accent, height=5)
+        cl.addWidget(self.meter)
+        l.addWidget(credit_card)
+        l.addSpacing(8)
         self.account = AccountCard(self.open_account)
         l.addWidget(self.account)
-        body, self.l = box(gap=14, pad=(30, 23, 30, 22))
+        body, self.l = box(gap=12, pad=(28, 22, 28, 20))
         layout.addWidget(body, 1)
-        self.index_label = label("", 34, ACCENT, True)
-        self.heading = label("", 30, bold=True)
-        self.sub = label("", 14, MUTE, wrap=True)
-        self.scope = label("", 14, INK, True)
+        self.index_label = label("", 30, ACCENT, True)
+        self.heading = label("", 26, bold=True)
+        self.sub = label("", 13, MUTE, wrap=True)
+        self.scope = label("", 13, INK, True)
         self.manual = None
         self.update_button = button("", self.open_pending_update, "update")
         self.update_button.hide()
+        self.appearance_button = button("外观", self.open_appearance, "help", "palette")
+        self.appearance_button.setIconSize(QSize(14, 14))
+        self.appearance_button.setToolTip("主题颜色与动效设置")
         self.help_button = button("使用指南", self.open_guide, "help", "guide")
         self.help_button.setIconSize(QSize(14, 14))
         self.help_button.setShortcut("F1")
@@ -191,28 +231,32 @@ class Window(QMainWindow):
                 None,
                 self.scope,
                 self.update_button,
+                self.appearance_button,
                 self.help_button,
-                gap=14,
+                gap=10,
             )
         )
         self.l.addWidget(self.sub)
-        self.guide, g = box(False, 10, (14, 5, 8, 5), "guide")
-        self.badge = label("", 13, INK, True)
+        self.guide, g = box(False, 10, (14, 7, 10, 7), "guide")
+        self.badge = label("", 13, ACCENT, True)
         self.tip = label("", 13, INK, wrap=True)
         g.addWidget(self.badge)
         g.addWidget(self.tip, 1)
         self.skip = button("跳过引导", self.stop_tutorial, "dismiss")
         g.addWidget(self.skip)
         self.l.addWidget(self.guide)
+        self.host = TransitionHost(body)
+        self.l.addWidget(self.host, 1)
         self.content = None
         self.saved = label("", 13, MUTE)
-        saved_icon = label("")
-        saved_icon.setPixmap(icon("save", MUTE).pixmap(17, 17))
+        self.saved_icon = label("")
+        self.saved_icon.setPixmap(icon("save", palette().text_secondary).pixmap(16, 16))
         self.back = button("上一步", lambda: self.go(self.page - 1))
         self.next = button("", self.advance, "primary")
         self.next.setLayoutDirection(Qt.RightToLeft)
-        self.next.setIconSize(QSize(19, 19))
-        self.l.addWidget(row(saved_icon, self.saved, None, self.back, self.next))
+        self.next.setIconSize(QSize(18, 18))
+        self.l.addWidget(row(self.saved_icon, self.saved, None, self.back, self.next))
+        self.toasts = ToastHost(self)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
         self._tour_checked = False
@@ -232,8 +276,16 @@ class Window(QMainWindow):
         self._reviews_callback = None
         self.review_tab = 0
         self.review_prefill = None
+        self._catalog_synced_at = 0.0
+        self._catalog_sync_banner = ""
+        self._catalog_sync_error = False
+        self._plan_sync = None
+        self._active_catalog_sync = None
         cleanup_stale_updates(self.model.folder / "updates")
         self.tour = TourOverlay(self, on_finish=self._finish_tour)
+        QApplication.styleHints().colorSchemeChanged.connect(
+            self._system_theme_changed, Qt.QueuedConnection
+        )
         self.go(self.s["step"])
         if self.model.warnings:
             QTimer.singleShot(0, lambda: self.warn("\n".join(self.model.warnings)))
@@ -290,15 +342,121 @@ class Window(QMainWindow):
         self.refresh_account()
 
     def warn(self, msg):
-        QMessageBox.warning(self, "通识选课规划", str(msg))
+        box = QMessageBox(QMessageBox.Warning, "通识选课规划", "", QMessageBox.Ok, self)
+        box.setTextFormat(Qt.PlainText)
+        box.setText(str(msg))
+        box.exec()
+
+    def notify(self, message, kind="info", duration_ms=3400):
+        return self.toasts.show_message(message, kind=kind, duration_ms=duration_ms)
+
+    def _refresh_nav_icons(self):
+        p = palette()
+        for j, b in enumerate(self.nav):
+            active = self.page == j
+            b.setChecked(active)
+            b.setIcon(
+                number(j + 1, active, j < self.s["step"])
+                if j < 4
+                else icon(
+                    ["search", "book", "chart", "review"][j - 4],
+                    p.accent if active else p.text_secondary,
+                )
+            )
+
+    def _apply_chrome_theme(self):
+        p = palette()
+        retheme_tree(self)
+        self._refresh_nav_icons()
+        self.account.refresh_icon()
+        self.meter.set_accent_color(p.accent)
+        self.saved_icon.setPixmap(icon("save", p.text_secondary).pixmap(16, 16))
+        self.credit_ring.update()
+        self.nav_indicator.update()
+        if hasattr(self, "grid") and self.grid is not None and isValid(self.grid):
+            self.grid.update()
+        if self.manual is not None and isValid(self.manual):
+            retheme_tree(self.manual)
+            apply_window_dwm(self.manual, dark=p.is_dark)
+
+    def set_theme_mode(self, mode):
+        clean = mode if mode in THEME_MODES else "light"
+        self.s["theme"] = clean
+        THEME.set_mode(clean, apply_app=True)
+        apply_window_dwm(self, dark=palette().is_dark)
+        self._apply_chrome_theme()
+        self.save(False)
+
+    @Slot()
+    def _system_theme_changed(self):
+        if (
+            self.isVisible()
+            and THEME.mode == "system"
+            and THEME.resolve_palette("system") != palette()
+        ):
+            THEME.set_mode("system")
+            self._apply_chrome_theme()
+
+    def set_motion_mode(self, mode):
+        clean = mode if mode in MOTION_MODES else "standard"
+        self.s["motion"] = clean
+        MOTION_CTRL.set_mode(clean)
+        self.save(False)
+
+    def open_appearance(self):
+        d, l = dialog(self, "外观与动效设置", 480, 320)
+        l.addWidget(label("主题外观", 14, bold=True))
+        theme_group = QButtonGroup(d)
+        theme_btns = []
+        for idx, mode in enumerate(THEME_MODES):
+            b = button(THEME_LABELS[mode], kind="tab")
+            b.setCheckable(True)
+            b.setChecked(self.s.get("theme", "light") == mode)
+            theme_group.addButton(b, idx)
+            theme_btns.append((b, 1))
+        l.addWidget(row(*theme_btns, gap=8))
+
+        def on_theme(idx):
+            mode = THEME_MODES[idx]
+            self.set_theme_mode(mode)
+            retheme_tree(d)
+            apply_window_dwm(d, dark=palette().is_dark)
+
+        theme_group.idClicked.connect(on_theme)
+
+        l.addSpacing(4)
+        l.addWidget(label("交互动效", 14, bold=True))
+        motion_group = QButtonGroup(d)
+        motion_btns = []
+        for idx, mode in enumerate(MOTION_MODES):
+            b = button(MOTION_LABELS[mode], kind="tab")
+            b.setCheckable(True)
+            b.setChecked(self.s.get("motion", "standard") == mode)
+            motion_group.addButton(b, idx)
+            motion_btns.append((b, 1))
+        l.addWidget(row(*motion_btns, gap=8))
+        l.addWidget(
+            muted(
+                "「标准」启用导航指示器、页面过渡与进度动效；「精简」减少位移；「关闭」所有界面立即到达目标状态。"
+            )
+        )
+
+        motion_group.idClicked.connect(
+            lambda idx: self.set_motion_mode(MOTION_MODES[idx])
+        )
+        l.addStretch()
+        l.addWidget(row(None, button("完成", d.accept, "primary")))
+        d.exec()
 
     def progress(self):
         audit = self.model.engine("audit", self.model.planning)
         total = (self.s["curriculum"] or {"total": 12})["total"]
         got = audit["core"] + audit["elective"]
-        self.credit.setText(f"{got}" + (f"  /  {total}" if total else ""))
+        self.credit.setText(f"{got:g}" + (f" / {total:g}" if total else ""))
         self.meter.setVisible(bool(total))
         self.meter.setValue(min(100, round(100 * got / (total or 1))))
+        self.credit_ring.setVisible(bool(total))
+        self.credit_ring.set_progress(got, total or 0, animate=self.isVisible())
         self.refresh_account()
 
     def save(self, changed=True):
@@ -394,7 +552,7 @@ class Window(QMainWindow):
         self._reviews_timer.start(80)
 
     def _poll_reviews(self):
-        if self._reviews_queue.empty():
+        if self._reviews_queue.empty() or QApplication.activeModalWidget() is not None:
             return
         self._reviews_timer.stop()
         self._reviews_busy = False
@@ -426,7 +584,14 @@ class Window(QMainWindow):
             callback(True, msg)
         if self.page == 7:
             self.content.refresh_reviews(changed)
-        elif changed and self.page in (3, 4) and not self.pending:
+        elif changed and self.page == 4:
+            self.content.refresh_catalog()
+        elif (
+            changed
+            and self.page == 3
+            and not self.pending
+            and not self._active_catalog_sync
+        ):
             self.go(self.page)
 
     def open_review_form(self, prefill=None):
@@ -485,8 +650,58 @@ class Window(QMainWindow):
             return
         self.prompt_update(release)
 
+    def mark_catalog_synced(self, meta=None, diff=None):
+        self._catalog_synced_at = time.monotonic()
+        self._catalog_sync_error = False
+        if meta is None:
+            self._catalog_sync_banner = ""
+            return
+        captured = stamp(meta["capturedAt"])
+        detail = (
+            f"（{meta['classes']} 个教学班，变化 {diff['changed']}）"
+            if diff is not None
+            else f"（{meta['classes']} 个教学班）"
+        )
+        self._catalog_sync_banner = f"已从交大同步课程库 · {captured}{detail}"
+
+    def _should_auto_sync_catalog(self):
+        if not self.s["autoSyncCatalog"] or not self.isVisible():
+            return False
+        if not (
+            self.session.online
+            or self.model.auth.has_session()
+            or self.model.auth.has_credentials()
+        ):
+            return False
+        return not (
+            self._catalog_synced_at and time.monotonic() - self._catalog_synced_at < 180
+        )
+
+    def cancel_plan_sync(self):
+        active = self._active_catalog_sync
+        self._active_catalog_sync = None
+        if active is not None:
+            job, timer = active
+            timer.stop()
+            desktop_sync.update(job, cancelled=True)
+            self.account.setEnabled(True)
+
+    def trigger_plan_sync(self):
+        if self.pending:
+            return
+        self.cancel_plan_sync()
+        self._plan_sync = "manual"
+        self.result = None
+        self.go(3)
+
     def showEvent(self, event):
         super().showEvent(event)
+        apply_window_dwm(self, dark=palette().is_dark)
+        if 0 <= self.page < len(self.nav):
+            QTimer.singleShot(
+                0,
+                lambda: self.nav_indicator.move_to(self.nav[self.page], animate=False),
+            )
         if not self._tour_checked:
             self._tour_checked = True
             if self.s.get("tour"):
@@ -538,19 +753,20 @@ class Window(QMainWindow):
             return
         if self.tour.active:
             self.tour.abort()
+        self.cancel_plan_sync()
+        prev_page = self.page
         self.page = i
+        if (
+            i == 3
+            and prev_page != 3
+            and not self._plan_sync
+            and self._should_auto_sync_catalog()
+        ):
+            self._plan_sync = "auto"
+            self.result = None
         if i < 4:
             self.s["step"] = i
-        for j, b in enumerate(self.nav):
-            b.setChecked(i == j)
-            b.setIcon(
-                number(j + 1, i == j, j < self.s["step"])
-                if j < 4
-                else icon(
-                    ["search", "book", "chart", "review"][j - 4],
-                    "white" if i == j else INK,
-                )
-            )
+        self._refresh_nav_icons()
         self.index_label.setVisible(i < 4)
         self.index_label.setText(f"{i + 1:02}")
         self.heading.setText(TITLES[i])
@@ -581,13 +797,10 @@ class Window(QMainWindow):
             if i < 4
             else "返回" + STEPS[self.s["step"]] + "  "
         )
-        self.next.setIcon(icon("save" if i == 3 else "next", "white"))
-        if self.content:
-            self.l.removeWidget(self.content)
-            self.content.hide()
-            self.content.deleteLater()
+        self.next.setEnabled(True)
+        self.next.setIcon(icon("save" if i == 3 else "next", palette().accent_text_on))
         self.save(False)
-        self.content = [
+        widget = [
             schedule,
             pages.records,
             pages.preferences,
@@ -597,7 +810,18 @@ class Window(QMainWindow):
             pages.audit,
             pages.reviews_page,
         ][i](self)
-        self.l.insertWidget(3, self.content, 1)
+        is_cross_page = prev_page != -1 and prev_page != i
+        direction = 0
+        if is_cross_page and prev_page < 4 and i < 4:
+            direction = 1 if i > prev_page else -1
+        self.host.set_page(widget, animate=is_cross_page, direction=direction)
+        self.content = widget
+        QTimer.singleShot(
+            0,
+            lambda target=self.nav[i], anim=is_cross_page: self.nav_indicator.move_to(
+                target, animate=anim
+            ),
+        )
 
     def run(self, work, done):
         self.pending = (queue.Queue(), done)
@@ -635,17 +859,19 @@ class Window(QMainWindow):
         ):
             event.ignore()
             return
+        self.cancel_plan_sync()
+        self.host.cancel_transition()
+        self.toasts.clear()
+        MOTION_CTRL.stop_all()
         self._update_timer.stop()
         self._reviews_timer.stop()
-        self.session.close()
+        self.session.close(wait=True)
         super().closeEvent(event)
 
 
 def main():
     app = QApplication(sys.argv)
-    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
     app.setWindowIcon(QIcon(str(ROOT / "desktop/logo.svg")))
     path = Path(os.getenv("LOCALAPPDATA", Path.home())) / "XJTUCoursePlanner"
     try:
@@ -658,6 +884,7 @@ def main():
                 "无法锁定个人记录，请检查应用是否已打开或目录是否可写。",
             )
             return
+        clean_runtime(path)
         win = Window(Model(path))
     except Exception as exc:  # noqa: BLE001 - surface errors at the GUI boundary
         QMessageBox.critical(None, "启动失败", str(exc))

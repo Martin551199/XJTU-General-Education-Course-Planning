@@ -6,7 +6,11 @@
 
 本机已构建时，双击根目录的 `启动桌面版.cmd`，也可直接打开 `output/西交通识选课规划.exe`。收到 ZIP 时先完整解压，保持 EXE 和同目录的 `_internal` 在一起。运行便携包无需安装 Python、Node 或启动本地服务器。仓库不跟踪打包产物，源码构建方法见下文。
 
-本地版本为 **v2.2.4**。启动后，程序会在后台检查 GitHub 正式发布并同步社区评价。离线时继续使用本地数据。可在「使用指南」中手动检查更新，也可选择稍后提醒或跳过版本。
+当前版本为 **v2.3.0**。启动后，程序会在后台检查 GitHub 正式发布并同步社区评价。离线时继续使用本地数据。可在「使用指南」中手动检查更新，也可选择稍后提醒或跳过版本。
+
+Windows x64 便携包约 58 MB，解压后程序约 108 MB。建议退出旧版后解压到新目录，确认新版能打开原档案后再处理旧目录。直接覆盖解压会留下旧版本已移除的依赖文件。也可通过旧版的应用内更新替换整套运行依赖。
+
+学校同步组件已随包压缩保存，无需另外下载。启动同步时会在本机应用数据目录临时展开约 101 MB 的 Node 运行时，核对大小和 SHA-256 后启动。独立浏览器会话结束后清理临时文件，异常退出时下次启动会重试清理。保留登录态的 Edge 配置与缓存另计。离线排课不会展开该组件。
 
 - 只有 GitHub 官方 API 提供有效 SHA-256 时，便携版才允许在应用内安装。下载支持仅官方源、镜像优先及自动选路，断流后可在同一线路尝试续传。下载时校验内容，安装前再次核对磁盘文件。无法取得校验信息、下载失败或使用源码版时，请从 GitHub 官方发布页核对版本，避免使用来源不明的安装包。
 - 解压前检查体积、文件数和磁盘空间。开始替换前，可以点击取消或按 Esc。替换时等待旧程序退出，收到新版启动确认后才清理旧版备份。恢复失败时，在安装目录保留 `_update_backup_*`，日志位于 `%LOCALAPPDATA%\XJTUCoursePlanner\updates\last-update.log`。请先关闭程序再处理备份。
@@ -19,9 +23,11 @@
 3. **选课偏好**　指定本学期总门数，包含在修课。根据[2026—2027 学年第二学期选课通知](https://jwc.xjtu.edu.cn/info/1093/10731.htm)，一般最多 1 门核心课和 2 门选修课，钱学森学院学生需按学院规定核对。已选上 2 门、还想继续增选时，可将目标设为 3 门，系统会按剩余的核心/选修名额推荐。核对评价筛选、未排定实践与已排除课程选项。
 4. **志愿方案**　比较均衡安排、余量优先、口碑优先和补齐要求。可行组合不足时可能少于四套。点击课程标题或「查看详细评价」可展开该课全部民间/社区评价与学校说明；不想要某门推荐课时点击「不想要这门课」即刻排除并自动重排替代组合，顶部可随时一键恢复。预览课表后导出当前方案为 TXT，编号表示不同课程的推荐顺序。各门课程的教学班志愿请按学校当轮规则分别核对并手动提交。
 
-首次打开应用会自动启动全屏聚光灯分步操作指引，依次高亮四步规划导航、左下角交大账号同步、周次切换、课表拖选、常用工具和右上角使用指南，支持「跳过 / 上一步 / 下一步」及键盘方向键、Enter 和 Esc；跳过或完成后不再自动弹出。页面顶部保留分步引导，可跳过或完成，导出成功也会结束引导。点击右上角「使用指南」或按 F1，独立窗口会打开当前页面对应的章节。可以边看图边操作，每节均有步骤、示例和可放大的界面截图。切换章节不会改变主窗口的页面、课程或选择。在指南左下角可点击「重看操作指引」重新播放分步指引，勾选「显示顶部引导」可重新开启四步提示。
+首次打开应用会自动启动全屏聚光灯分步操作指引，依次高亮四步规划导航、左下角交大账号同步、周次切换、课表拖选、常用工具和右上角使用指南，支持「跳过 / 上一步 / 下一步」及键盘方向键、Enter 和 Esc；跳过或完成后不再自动弹出。页面顶部保留分步引导，可跳过或完成，导出成功也会结束引导。点击右上角「外观」可实时切换**浅色 / 深色 / 跟随系统**主题及**标准 / 精简 / 关闭**交互动效（自动保存至本机 `profile.json`，切换时保留当前页面状态与评价草稿）。点击右上角「使用指南」或按 F1，独立窗口会打开当前页面对应的章节。可以边看图边操作，每节均有步骤、示例和可放大的界面截图。切换章节不会改变主窗口的页面、课程或选择。在指南左下角可点击「重看操作指引」重新播放分步指引，勾选「显示顶部引导」可重新开启四步提示。
 
-课程库、培养方案、学分进度与评价与反馈可随时打开，右下角按钮返回原步骤。
+可随时打开「课程库」「培养方案」「学分进度」和「评价与反馈」，点击右下角按钮返回原步骤。
+
+志愿方案默认使用本地课程库。需要最新余量时，点击「同步课程库」。也可以在「选课偏好」中开启自动同步，已有登录态或已保存账号时，进入志愿页会尝试刷新，3 分钟内不重复。重启恢复上次页面时直接使用本地数据。需要验证或选择批次时，点击「重试同步」继续。确认更新前可核对学期、校区及教学班变化。跳过或拒绝更新会继续使用本地课程库。
 
 「比较志愿方案」在每门推荐课的名称下方列出通识课类别和课程板块，方便对照学校选课页。
 
@@ -69,16 +75,18 @@ python -m venv .venv
 .venv\Scripts\python.exe -m desktop.build
 ```
 
-请先退出应用。打包会在 `output` 中更新程序、运行依赖、说明、修改日志和仅含程序主体的 `西交通识选课规划-Windows-x64.zip`，保留预览图。桌面端用 QuickJS-NG 直接执行 `public/engine.js`、`curriculum.js` 与 `sync-core.js`，通过 `desktop/bridge.js` 传递 JSON。窗口、课表、表单和文件操作均由 Qt 和 Python 实现。生成方案与同步在后台执行。默认不启动网络服务。
+请先退出应用。打包会在 `output` 中更新程序、运行依赖、说明、修改日志、仅含程序主体的 `西交通识选课规划-Windows-x64.zip` 及其 SHA-256 文件，保留预览图。桌面端用 QuickJS-NG 直接执行 `public/engine.js`、`curriculum.js` 与 `sync-core.js`，通过 `desktop/bridge.js` 传递 JSON。窗口、课表、表单和文件操作均由 Qt 和 Python 实现。生成方案与同步在后台执行。默认不启动网络服务。
 
-指南图片位于 `desktop/examples`。调整界面后可在项目根目录运行 `.venv\Scripts\python.exe -m scripts.render_guide` 重新生成，再执行桌面打包命令。脚本用临时档案和内置课程，示例不读取个人规划记录。
+打包脚本仅在 PyInstaller 暂存目录中精简 Qt 与 Playwright 资源，ZIP 保持标准 Deflate 和 Store 格式。升级 Playwright 时应先核对官方 Windows x64 安装包所带的 `node.exe`，同步维护 `desktop/runtime.py` 中的文件大小和 SHA-256，并复测学校同步。
+
+指南图片位于 `desktop/examples`。调整界面后可在项目根目录运行 `.venv\Scripts\python.exe -m scripts.render_guide` 重新生成，再执行桌面打包命令。脚本用临时档案和内置课程，示例不读取个人规划记录。桌面端设计令牌、双主题与动效规范见 [docs/ui-design-system.md](docs/ui-design-system.md)。
 
 ## 验证
 
 ```powershell
 .venv\Scripts\python.exe -m unittest discover -s tests
-.venv\Scripts\ruff.exe check desktop tests/test_native.py tests/test_personal.py scripts/render_guide.py
-.venv\Scripts\ruff.exe format --check desktop tests/test_native.py tests/test_personal.py scripts/render_guide.py
+.venv\Scripts\ruff.exe check desktop tests scripts/render_guide.py
+.venv\Scripts\ruff.exe format --check desktop tests/test_native.py tests/test_personal.py tests/test_design.py tests/test_runtime.py tests/test_updater.py scripts/render_guide.py
 node --check desktop/bridge.js
 node --check desktop/academic.js
 npm run check

@@ -56,7 +56,7 @@ def make_portable_zip(path: Path, *, nested=True, exe_bytes=b"NEW_EXE", inner="n
 
 class UpdaterLogicTests(unittest.TestCase):
     def test_version_comparison_and_url_allowlist(self):
-        self.assertEqual(APP_VERSION, "2.2.4")
+        self.assertEqual(APP_VERSION, "2.3.0")
         self.assertFalse(is_newer("v2.2.1", "2.2.1"))
         self.assertFalse(is_newer("2.2.0", "2.2.1"))
         self.assertFalse(is_newer("v2.2.1-beta.1", "2.2.1"))
@@ -687,7 +687,7 @@ class UpdaterGuiTests(unittest.TestCase):
         self.app.processEvents()
         self.addCleanup(self.win.close)
 
-    def _sample_release(self, version="2.3.0"):
+    def _sample_release(self, version="2.3.1"):
         return ReleaseInfo(
             tag=f"v{version}",
             version=version,
@@ -707,7 +707,7 @@ class UpdaterGuiTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_auto_check_defers_for_tour_and_respects_skipped_version(self):
-        release = self._sample_release("2.3.0")
+        release = self._sample_release("2.3.1")
         prompted = []
         with patch.object(
             self.win,
@@ -720,17 +720,17 @@ class UpdaterGuiTests(unittest.TestCase):
             # Deferred while tour is open; header badge is already available.
             self.assertEqual(prompted, [])
             self.assertTrue(self.win.update_button.isVisible())
-            self.assertEqual(self.win.update_button.text(), "更新 v2.3.0")
+            self.assertEqual(self.win.update_button.text(), "更新 v2.3.1")
 
             # Finishing tour triggers the deferred update prompt.
             self.win.tour.skip_btn.click()
             QTest.qWait(220)
-            self.assertEqual(prompted, ["2.3.0"])
+            self.assertEqual(prompted, ["2.3.1"])
 
             # Skipping this version persists to profile.json and suppresses auto prompts.
             dlg = UpdateDialog(self.win, release, install_dir=None)
             dlg.skip_btn.click()
-            self.assertEqual(Model(self.tmp.name).state["skippedVersion"], "2.3.0")
+            self.assertEqual(Model(self.tmp.name).state["skippedVersion"], "2.3.1")
             self.assertFalse(self.win.update_button.isVisible())
 
             prompted.clear()
@@ -741,7 +741,7 @@ class UpdaterGuiTests(unittest.TestCase):
             # Manual check still surfaces the skipped version.
             self.win.check_updates(manual=True, fetcher=lambda: release)
             self._wait_update_done()
-            self.assertEqual(prompted, ["2.3.0"])
+            self.assertEqual(prompted, ["2.3.1"])
 
     def test_manual_up_to_date_and_error_handling(self):
         same = self._sample_release(APP_VERSION)
@@ -928,7 +928,7 @@ class UpdaterGuiTests(unittest.TestCase):
         (install_dir / EXE_NAME).write_bytes(b"OLD")
 
         rel_with_sha = ReleaseInfo(
-            **{**self._sample_release("2.3.0").__dict__, "sha256": "b" * 64}
+            **{**self._sample_release("2.3.1").__dict__, "sha256": "b" * 64}
         )
         seen_modes = []
 
@@ -978,7 +978,7 @@ class UpdaterGuiTests(unittest.TestCase):
             dlg.close()
 
         # Without SHA-256, mirror selector stays hidden and mode falls back to direct.
-        rel_no_sha = self._sample_release("2.3.0")
+        rel_no_sha = self._sample_release("2.3.1")
         dlg2 = UpdateDialog(self.win, rel_no_sha, install_dir=install_dir)
         dlg2.setAttribute(Qt.WA_DontShowOnScreen)
         dlg2.show()
